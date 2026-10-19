@@ -462,6 +462,14 @@ func (c *serveCmd) syncthingMain() {
 	// early etc. will have it available.
 	slog.Info(build.LongVersion) //nolint:sloglint
 
+	// Re-arm the log traps armed before the last restart, and keep the
+	// file current from here on (internal/slogutil/trap_persist.go). Trap
+	// ring dumps land next to the panic logs, but outside the panic-*.log
+	// glob: they are not crashes and must not reach crash reporting.
+	slogutil.RestoreLogTraps(filepath.Join(locations.GetBaseDir(locations.ConfigBaseDir), "logtraps.json"), func(tag string) string {
+		return logTrapDumpPath(filepath.Dir(locations.Get(locations.PanicLog)), tag, time.Now())
+	})
+
 	// Syncthing already knows its own writes (its database lives inside the
 	// watched home tree, and every pulled file), so self-events are pure
 	// journaling+delivery overhead on a busy tree. Opt in to server-side
@@ -821,11 +829,19 @@ func initialAutoUpgradeCheck(misc *db.Typed) (upgrade.Release, error) {
 	return release, nil
 }
 
+// logTrapDumpPath names a log-trap ring dump. The name must stay outside
+// the panic-*.log glob that uploadPanicLogs sends to the crash reporting
+// server: a trap firing is not a crash (dev.228 uploaded 67 such dumps).
+func logTrapDumpPath(dir, tag string, now time.Time) string {
+	return filepath.Join(dir, "logtrap-"+now.Format("20060102-150405")+"-"+tag+".log")
+}
+
 // cleanConfigDirectory removes old, unused configuration and index formats, a
 // suitable time after they have gone out of fashion.
 func cleanConfigDirectory() {
 	patterns := map[string]time.Duration{
 		"panic-*.log":               7 * 24 * time.Hour,  // keep panic logs for a week
+		"logtrap-*.log":             7 * 24 * time.Hour,  // keep log-trap ring dumps for a week
 		"audit-*.log":               7 * 24 * time.Hour,  // keep audit logs for a week
 		"index-v0.14.0.db-migrated": 14 * 24 * time.Hour, // keep old index format for two weeks
 		"config.xml.v*":             30 * 24 * time.Hour, // old config versions for a month
