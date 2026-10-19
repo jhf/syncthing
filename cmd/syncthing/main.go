@@ -462,6 +462,13 @@ func (c *serveCmd) syncthingMain() {
 	// early etc. will have it available.
 	slog.Info(build.LongVersion) //nolint:sloglint
 
+	// Re-arm the log traps armed before the last restart, and keep the
+	// file current from here on (internal/slogutil/trap_persist.go). Trap
+	// ring dumps land next to the panic logs.
+	slogutil.RestoreLogTraps(filepath.Join(locations.GetBaseDir(locations.ConfigBaseDir), "logtraps.json"), func(tag string) string {
+		return strings.TrimSuffix(locations.GetTimestamped(locations.PanicLog), ".log") + "-trap-" + tag + ".log"
+	})
+
 	// Syncthing already knows its own writes (its database lives inside the
 	// watched home tree, and every pulled file), so self-events are pure
 	// journaling+delivery overhead on a busy tree. Opt in to server-side
