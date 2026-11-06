@@ -195,3 +195,36 @@ func TestPickJitterDeterministic(t *testing.T) {
 		t.Errorf("jitter never moved the pick across 7 days: %v", seen)
 	}
 }
+
+// A quiet evening broken up by short bursts every 20 minutes (a cron job,
+// a periodic pairing) still holds a 40-minute job, and PickFor must find
+// it. The longest near-minimum run stops at each burst, so Pick's window
+// is shorter than the job; this shape put yarlung's longest run at 13
+// minutes inside a five-hour quiet evening (2026-11-28).
+func TestPickForFindsQuietStretchInFragmentedEvening(t *testing.T) {
+	h := &Hist{Days: map[string]bool{}}
+	for d := 0; d < 10; d++ {
+		date := day("2026-10-05 00:00").Add(time.Duration(d) * 24 * time.Hour)
+		h.Days[date.Format("2006-01-02")] = true
+	}
+	for m := 0; m < minutesPerDay; m++ {
+		h.MinuteOfDay[m] = 1000 // busy all day
+	}
+	for m := 16 * 60; m < 21*60; m++ { // quiet 16:00-21:00 ...
+		h.MinuteOfDay[m] = 10
+		if m%20 == 0 { // ... but for a two-minute burst every 20 minutes
+			h.MinuteOfDay[m] = 3000
+			h.MinuteOfDay[m+1] = 3000
+		}
+	}
+	d := day("2026-10-20 12:00")
+	_, runLen := h.Pick(d)
+	if runLen >= 40 {
+		t.Fatalf("fixture: Pick's longest run is %d minutes; the evening must look fragmented to it", runLen)
+	}
+	got := h.PickFor(d, 40)
+	minute := got.Hour()*60 + got.Minute()
+	if minute < 16*60-smoothRadiusMin || minute+40 > 21*60+smoothRadiusMin {
+		t.Errorf("PickFor(40 min) = %v, want a start inside the 16:00-21:00 quiet evening", got)
+	}
+}
