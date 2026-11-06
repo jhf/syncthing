@@ -117,21 +117,8 @@ func (a *App) maintenanceEval(dir string, now time.Time) {
 		return
 	}
 
-	var pick time.Time
-	var runLenMin int
-	if fixed := os.Getenv("STMAINTENANCETIME"); fixed != "" {
-		t, err := time.Parse("15:04", fixed)
-		if err != nil {
-			slog.Warn("STMAINTENANCETIME unparsable, ignoring", slog.String("value", fixed))
-			return
-		}
-		y, m, d := now.Date()
-		pick = time.Date(y, m, d, t.Hour(), t.Minute(), 0, 0, now.Location())
-		runLenMin = 60 // fixed window: assume an hour fits
-	} else {
-		pick, runLenMin = activityhist.Global.Pick(now)
-	}
-	if !inMaintenanceWindow(now, pick, runLenMin) {
+	plan, ok := a.maintenancePlanFor(dir, now)
+	if !ok || !inMaintenanceWindow(now, plan.pick, plan.windowMin) {
 		return
 	}
 
@@ -144,37 +131,22 @@ func (a *App) maintenanceEval(dir string, now time.Time) {
 	}
 	_ = os.Chtimes(lastPath, now, now)
 
-	var due []string
-	dbs, _ := filepath.Glob(filepath.Join(dir, "*.db"))
-	for _, db := range dbs {
-		if sqlite.DefragDue(db) {
-			due = append(due, db)
-		}
+	jobs := maintenanceJobsDue(dir, now)
+	if len(jobs.defrag) == 0 && len(jobs.analyze) == 0 {
+		return
 	}
-	if len(due) == 0 {
+	if plan.fixed && time.Duration(durationSafetyFactor*float64(jobs.expected)) > time.Duration(plan.windowMin)*time.Minute {
+		slog.Info("Maintenance skipped: fixed maintenance window too short for database maintenance",
+			slog.Int("windowMinutes", plan.windowMin),
+			slog.Duration("expectedDuration", jobs.expected),
+			slog.Int64("dueBytes", jobs.defragBytes),
+			slog.Int64("analyzeBytes", jobs.analyzeBytes),
+			slog.Int("databasesDue", len(jobs.defrag)),
+			slog.Int("databasesAnalyzeDue", len(jobs.analyze)))
 		return
 	}
 
-	var dueBytes int64
-	for _, db := range due {
-		if fi, err := os.Stat(db); err == nil {
-			dueBytes += fi.Size()
-			if wi, err := os.Stat(db + "-wal"); err == nil {
-				dueBytes += wi.Size()
-			}
-		}
-	}
-	if expected := activityhist.Global.ExpectedDurationFor("db-defrag", dueBytes); expected > 0 &&
-		time.Duration(runLenMin)*time.Minute < time.Duration(durationSafetyFactor*float64(expected)) {
-		slog.Info("Maintenance skipped: predicted idle run too short for database defrag",
-			slog.Int("idleRunMinutes", runLenMin),
-			slog.Duration("expectedDuration", expected),
-			slog.Int64("dueBytes", dueBytes),
-			slog.Int("databasesDue", len(due)))
-		return
-	}
-
-	for _, db := range due {
+	for _, db := range jobs.defrag {
 		fd, err := os.Create(db + sqlite.DefragPendingSuffix)
 		if err != nil {
 			slog.Warn("Maintenance arming failed", slogutil.FilePath(db), slogutil.Error(err))
@@ -182,10 +154,131 @@ func (a *App) maintenanceEval(dir string, now time.Time) {
 		}
 		fd.Close() //nolint:errcheck
 	}
-	slog.Info("Maintenance window: restarting for scheduled database defrag",
-		slog.Time("picked", pick),
-		slog.Int("idleRunMinutes", runLenMin),
-		slog.Int("databasesDue", len(due)))
+	for _, db := range jobs.analyze {
+		fd, err := os.Create(db + sqlite.AnalyzePendingSuffix)
+		if err != nil {
+			slog.Warn("Maintenance arming failed", slogutil.FilePath(db), slogutil.Error(err))
+			return
+		}
+		fd.Close() //nolint:errcheck
+	}
+	slog.Info("Maintenance window: restarting for scheduled database maintenance",
+		slog.Time("picked", plan.pick),
+		slog.Int("windowMinutes", plan.windowMin),
+		slog.Duration("expectedDuration", jobs.expected),
+		slog.Int("databasesDefragDue", len(jobs.defrag)),
+		slog.Int("databasesAnalyzeDue", len(jobs.analyze)))
 	_ = activityhist.Global.Save(filepath.Join(dir, activityHistFile))
 	a.Stop(svcutil.ExitRestart)
+}
+
+// maintenancePlan is one local day's maintenance window: starts are
+// admissible in [pick, pick+windowMin).
+type maintenancePlan struct {
+	day       string
+	pick      time.Time
+	windowMin int
+	fixed     bool // STMAINTENANCETIME: the window is not sized to the job
+}
+
+// maintenancePlanFor returns today's window, computed once per local day.
+// The window is sized to the work due today: starts are admissible in the
+// quietest stretch that still leaves room for the whole expected duration
+// after the last admissible start. A job never measured has no size; it
+// gets the longest predicted idle run, as before.
+func (a *App) maintenancePlanFor(dir string, now time.Time) (maintenancePlan, bool) {
+	day := now.Format("2006-01-02")
+	if a.maintPlan != nil && a.maintPlan.day == day {
+		return *a.maintPlan, true
+	}
+	p := maintenancePlan{day: day}
+	if fixed := os.Getenv("STMAINTENANCETIME"); fixed != "" {
+		t, err := time.Parse("15:04", fixed)
+		if err != nil {
+			slog.Warn("STMAINTENANCETIME unparsable, ignoring", slog.String("value", fixed))
+			return p, false
+		}
+		y, m, d := now.Date()
+		p.pick = time.Date(y, m, d, t.Hour(), t.Minute(), 0, 0, now.Location())
+		p.windowMin = 60 // fixed window: assume an hour fits
+		p.fixed = true
+	} else if jobs := maintenanceJobsDue(dir, now); jobs.expected > 0 {
+		// Starts are admissible for half the expected duration (the
+		// durationSafetyFactor margin) plus two scheduler ticks, so one late
+		// or dropped tick cannot miss a short job's window; the quiet
+		// stretch searched is that window plus the job itself.
+		p.windowMin = ceilMinutes(time.Duration((durationSafetyFactor-1)*float64(jobs.expected))) + 2*int(maintenanceTick/time.Minute)
+		p.pick = activityhist.Global.PickFor(now, p.windowMin+ceilMinutes(jobs.expected))
+		slog.Info("Maintenance planned",
+			slog.Time("picked", p.pick),
+			slog.Int("windowMinutes", p.windowMin),
+			slog.Duration("expectedDuration", jobs.expected),
+			slog.Int("databasesDefragDue", len(jobs.defrag)),
+			slog.Int("databasesAnalyzeDue", len(jobs.analyze)))
+	} else {
+		var runLen int
+		p.pick, runLen = activityhist.Global.Pick(now)
+		p.windowMin = runLen
+	}
+	a.maintPlan = &p
+	return p, true
+}
+
+func ceilMinutes(d time.Duration) int {
+	return int((d + time.Minute - 1) / time.Minute)
+}
+
+// maintenanceJobs is the database work due by the end of the local day.
+type maintenanceJobs struct {
+	defrag, analyze           []string
+	defragBytes, analyzeBytes int64
+	expected                  time.Duration
+}
+
+// maintenanceJobsDue lists the databases due for defrag and for ANALYZE by
+// the end of now's local day, so today's window takes what comes due
+// today, and estimates the total duration from the jobs actually due: a
+// job that is not due costs nothing (its absolute duration EMA added 6m39s
+// to every yarlung estimate with no defrag due).
+func maintenanceJobsDue(dir string, now time.Time) maintenanceJobs {
+	y, m, d := now.Date()
+	endOfDay := time.Date(y, m, d+1, 0, 0, 0, 0, now.Location())
+	var j maintenanceJobs
+	dbs, _ := filepath.Glob(filepath.Join(dir, "*.db"))
+	for _, db := range dbs {
+		if sqlite.DefragDue(db) {
+			j.defrag = append(j.defrag, db)
+		}
+	}
+	// Planner statistics: a weekly offline ANALYZE rides the same
+	// restart. It alone justifies a restart once statistics are stale.
+	// When one database is due, all are analyzed together: completion
+	// markers written seconds apart would otherwise come due seconds apart
+	// a week later, each with its own restart.
+	for _, db := range dbs {
+		if sqlite.AnalyzeDue(db, endOfDay) {
+			j.analyze = dbs
+			break
+		}
+	}
+	for _, db := range j.defrag {
+		if fi, err := os.Stat(db); err == nil {
+			j.defragBytes += fi.Size()
+			if wi, err := os.Stat(db + "-wal"); err == nil {
+				j.defragBytes += wi.Size()
+			}
+		}
+	}
+	for _, db := range j.analyze {
+		if fi, err := os.Stat(db); err == nil {
+			j.analyzeBytes += fi.Size()
+		}
+	}
+	if len(j.defrag) > 0 {
+		j.expected += activityhist.Global.ExpectedDurationFor("db-defrag", j.defragBytes)
+	}
+	if len(j.analyze) > 0 {
+		j.expected += activityhist.Global.ExpectedDurationFor("db-analyze", j.analyzeBytes)
+	}
+	return j
 }
