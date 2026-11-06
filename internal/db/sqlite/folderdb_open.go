@@ -40,6 +40,11 @@ type folderDB struct {
 	// mtimes batches advisory virtual-time writes into single transactions
 	// (see folderdb_mtimes.go).
 	mtimes *mtimeBatcher
+
+	// gcRetiredBatch is the retired-blocklist GC batch size learned from
+	// measured lock holds, carried from one GC run to the next; zero until
+	// the first run (see garbageCollectRetiredBlocklists).
+	gcRetiredBatch atomic.Int64
 }
 
 // Close shuts the folder database down. The background need-table builder

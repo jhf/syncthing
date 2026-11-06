@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"time"
 
 	"github.com/jmoiron/sqlx"
 	"github.com/syncthing/syncthing/internal/db"
@@ -59,6 +60,7 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
 		if err := s.backfillNeedForDevice(txp, deviceIdx); err != nil {
 			return wrap(err)
 		}
+		s.updateLock.Mark("backfill")
 	}
 
 	//nolint:sqlclosecheck
@@ -114,6 +116,16 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
 	}
 
 	var prevRemoteSeq int64
+	s.updateLock.Mark("begin")
+	// Each row runs the same statements; summing their time per statement
+	// tells which one a long rows phase spent its time in.
+	var steps updateRowSteps
+	t := time.Now()
+	lap := func(d *time.Duration) {
+		now := time.Now()
+		*d += now.Sub(t)
+		t = now
+	}
 	for i, f := range fs {
 		f.Name = osutil.NormalizedFilename(f.Name)
 
@@ -139,14 +151,17 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
 		}
 
 		var nameIdx int64
+		lap(&steps.prep)
 		if err := insertNameStmt.Get(&nameIdx, f.Name); err != nil {
 			return wrap(err, "insert name")
 		}
+		lap(&steps.name)
 
 		var versionIdx int64
 		if err := insertVersionStmt.Get(&versionIdx, f.Version.String()); err != nil {
 			return wrap(err, "insert version")
 		}
+		lap(&steps.version)
 
 		var newHash []byte
 		if blockshash != nil {
@@ -155,11 +170,13 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
 		if err := retireReplacedBlocklist(txp, deviceIdx, nameIdx, newHash); err != nil {
 			return wrap(err)
 		}
+		lap(&steps.retire)
 
 		var localSeq int64
 		if err := insertFileStmt.Get(&localSeq, deviceIdx, remoteSeq, f.Type, f.ModTime().UnixNano(), f.Size, f.IsDeleted(), f.LocalFlags, blockshash, nameIdx, versionIdx); err != nil {
 			return wrap(err, "insert file")
 		}
+		lap(&steps.file)
 
 		if len(f.Blocks) > 0 {
 			// Indirect the block list
@@ -170,11 +187,14 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
 			}
 			if _, err := insertBlockListStmt.Exec(f.BlocksHash, bs); err != nil {
 				return wrap(err, "insert blocklist")
-			} else if device == protocol.LocalDeviceID && !options.SkipBlockIndex {
+			}
+			lap(&steps.blocklist)
+			if device == protocol.LocalDeviceID && !options.SkipBlockIndex {
 				// Insert all blocks
 				if err := s.insertBlocksLocked(txp, f.BlocksHash, f.Blocks); err != nil {
 					return wrap(err, "insert blocks")
 				}
+				lap(&steps.blocks)
 			}
 
 			f.Blocks = nil
@@ -191,19 +211,37 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
 		if _, err := insertFileInfoStmt.Exec(localSeq, bs); err != nil {
 			return wrap(err, "insert fileinfo")
 		}
+		lap(&steps.fileinfo)
 
 		// Update global and need
 		if err := s.recalcGlobalForFile(txp, f.Name); err != nil {
 			return wrap(err)
 		}
+		lap(&steps.global)
 	}
 
+	s.updateLock.Mark(fmt.Sprintf("rows(%d)", len(fs)))
+	s.updateLock.Detail(steps.String())
 	if err := tx.Commit(); err != nil {
 		return wrap(err)
 	}
+	s.updateLock.Mark("commit")
 
 	s.periodicCheckpointLocked(fs)
+	s.updateLock.Mark("checkpoint")
 	return nil
+}
+
+// updateRowSteps sums an Update's rows phase per statement; prep is the Go
+// work between statements (hashing, marshalling).
+type updateRowSteps struct {
+	prep, name, version, retire, file, blocklist, blocks, fileinfo, global time.Duration
+}
+
+func (r updateRowSteps) String() string {
+	ms := func(d time.Duration) time.Duration { return d.Round(time.Microsecond) }
+	return fmt.Sprintf("name=%v version=%v retire=%v file=%v blocklist=%v blocks=%v fileinfo=%v global=%v prep=%v",
+		ms(r.name), ms(r.version), ms(r.retire), ms(r.file), ms(r.blocklist), ms(r.blocks), ms(r.fileinfo), ms(r.global), ms(r.prep))
 }
 
 func enqueueRetiredBlocklist(txp *txPreparedStmts, hash []byte) error {
