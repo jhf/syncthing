@@ -8,10 +8,13 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math/rand"
+	"slices"
 	"strings"
 	"time"
 
@@ -38,6 +41,25 @@ var gcRetiredBatchSize = 10_000
 // gcRetiredBatchHook, when set, runs between retired-GC batches with
 // updateLock released. Tests only.
 var gcRetiredBatchHook func()
+
+// gcLiveHoldTarget is how long one live-table GC chunk may hold updateLock.
+// It is the same quantum a scan chunk holds the folder's Serve loop
+// (lib/model scanChunkBudget): a writer queued behind GC waits at most about
+// this long. The key span of a chunk adapts to it from the measured cost of
+// the previous chunk. A var so tests can force one-key chunks.
+var gcLiveHoldTarget = 250 * time.Millisecond
+
+// gcLiveSpanStart is the row count of the first live-table GC chunk; later
+// chunks adapt. A var so tests can force one-row chunks.
+var gcLiveSpanStart int64 = 4096
+
+// gcLiveChunkHook, when set, runs between live-table GC chunks with
+// updateLock released. Tests only.
+var gcLiveChunkHook func()
+
+// gcCandidateBatch bounds the bound parameters of one name/version GC
+// DELETE, under SQLite's default limit of 32,766.
+const gcCandidateBatch = 1000
 
 // gcMaxRuntime is the max time to spend on gc, per table, per run. It is a var
 // rather than a const so tests can force the interrupted path.
@@ -132,8 +154,7 @@ func (s *Service) periodic(ctx context.Context) error {
 	t1 := time.Now()
 	defer func() { slog.DebugContext(ctx, "Periodic done in", "t1", time.Since(t1), "t0t1", t1.Sub(t0)) }()
 
-	// tidy needs no lock; see the folder-GC tidy call below.
-	if err := tidy(ctx, s.sdb.sql); err != nil {
+	if err := tidy(ctx, s.sdb.baseDB); err != nil {
 		return err
 	}
 
@@ -160,18 +181,12 @@ func (s *Service) periodic(ctx context.Context) error {
 			}
 		}
 
-		// Run the GC steps, in a function to be able to use a deferred
-		// unlock. Only the live-table steps need updateLock; the blocklist
-		// GC releases it internally per chunk/batch.
-		if err := func() error {
-			fdb.updateLock.Lock()
-			defer fdb.updateLock.Unlock()
-
-			if err := garbageCollectOldDeletedLocked(ctx, fdb); err != nil {
-				return wrap(err)
-			}
-			return garbageCollectNamesAndVersions(ctx, fdb)
-		}(); err != nil {
+		// Every GC step takes updateLock per bounded chunk and releases it
+		// between chunks, checking ctx there.
+		if err := garbageCollectOldDeleted(ctx, fdb); err != nil {
+			return wrap(err)
+		}
+		if err := garbageCollectNamesAndVersions(ctx, fdb); err != nil {
 			return wrap(err)
 		}
 
@@ -179,11 +194,8 @@ func (s *Service) periodic(ctx context.Context) error {
 			return wrap(err)
 		}
 
-		// tidy runs unlocked: ANALYZE on a multi-million-row folder takes
-		// many minutes, and holding updateLock across it wedges every
-		// Update behind it (observed live on yarlung 2026-10-13 as a ~10
-		// minute stall that parked a connection dispatcher).
-		if err := tidy(ctx, fdb.sql); err != nil {
+		// Maintenance yields updateLock between bounded statements.
+		if err := tidy(ctx, fdb.baseDB); err != nil {
 			return wrap(err)
 		}
 
@@ -192,49 +204,246 @@ func (s *Service) periodic(ctx context.Context) error {
 	}))
 }
 
-func tidy(ctx context.Context, db *sqlx.DB) error {
-	conn, err := db.Conn(ctx)
+const tidyVacuumPages = 64
+
+// Work limits bound SQLite work, not elapsed time on stalled storage.
+func tidy(ctx context.Context, db *baseDB) error {
+	conn, err := db.sql.Conn(ctx)
 	if err != nil {
 		return wrap(err)
 	}
 	defer conn.Close()
-	_, _ = conn.ExecContext(ctx, `ANALYZE`)
-	_, _ = conn.ExecContext(ctx, `PRAGMA optimize`)
-	_, _ = conn.ExecContext(ctx, `PRAGMA incremental_vacuum`)
-	_, _ = conn.ExecContext(ctx, `PRAGMA journal_size_limit = 8388608`)
-	_, _ = conn.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
-	return nil
+
+	step := func(stmt string, scan func(*sql.Rows) ([]any, error)) error {
+		db.updateLock.Lock()
+		start := time.Now()
+		rows, err := conn.QueryContext(ctx, stmt)
+		count := 0
+		var values []any
+		if err == nil {
+			for rows.Next() {
+				count++
+				if scan != nil {
+					if values, err = scan(rows); err != nil {
+						break
+					}
+				} else {
+					cols, _ := rows.Columns()
+					values = make([]any, len(cols))
+					ptrs := make([]any, len(cols))
+					for i := range ptrs {
+						ptrs[i] = &values[i]
+					}
+					if err = rows.Scan(ptrs...); err != nil {
+						break
+					}
+				}
+			}
+			if err == nil {
+				err = rows.Err()
+			}
+			if closeErr := rows.Close(); err == nil {
+				err = closeErr
+			}
+		}
+		duration := time.Since(start)
+		db.updateLock.Unlock()
+		slog.InfoContext(ctx, "Database tidy statement", "db", db.path, "statement", stmt, "duration", duration, "rows", count, "result", values, "error", err)
+		return wrap(err)
+	}
+
+	// Statistics are refreshed only by PRAGMA optimize, under a hard time
+	// budget. Full per-table ANALYZE moved to the offline maintenance
+	// restart (analyzeOffline, db_analyze.go): on yarlung's 10 GB HDD folder
+	// DB, ANALYZE "blocks" (4M rows, WITHOUT ROWID) walked the whole table
+	// despite analysis_limit and held updateLock for 7m48s (2026-11-06 15:00
+	// UTC), stalling Update and index handling into connection resets.
+	// optimize re-analyzes only tables whose row count drifted materially;
+	// statistics are rarely stale here. analysis_limit is per connection.
+	if err := step(`PRAGMA analysis_limit = 1000`, nil); err != nil {
+		return err
+	}
+	if err := tidyBudgetedStep(ctx, db, conn, `PRAGMA optimize`, tidyOptimizeBudget); err != nil {
+		return err
+	}
+	freePages := 0
+	readFree := func() error {
+		return step(`PRAGMA freelist_count`, func(rows *sql.Rows) ([]any, error) {
+			err := rows.Scan(&freePages)
+			return []any{freePages}, err
+		})
+	}
+	if err := readFree(); err != nil {
+		return err
+	}
+	// Cap this run at its initial freelist, even if concurrent Updates free
+	// more pages. Stop if auto_vacuum is off or a batch makes no progress.
+	for budget := freePages; budget > 0; budget -= tidyVacuumPages {
+		before := freePages
+		if err := step(`PRAGMA incremental_vacuum(64)`, nil); err != nil {
+			return err
+		}
+		if err := readFree(); err != nil {
+			return err
+		}
+		if freePages == 0 || freePages >= before {
+			break
+		}
+	}
+	if err := step(`PRAGMA journal_size_limit = 8388608`, nil); err != nil {
+		return err
+	}
+	// TRUNCATE can wait on a pinned reader whose consumer is waiting for
+	// Update and hence this mutex. PASSIVE never waits for readers/writers.
+	// Its result reports busy, WAL pages and checkpointed pages in the log.
+	return step(`PRAGMA wal_checkpoint(PASSIVE)`, nil)
 }
 
 func garbageCollectNamesAndVersions(ctx context.Context, fdb *folderDB) error {
 	l := slog.With("folder", fdb.folderID, "fdb", fdb.baseName)
 
-	res, err := fdb.stmt(`
-		DELETE FROM file_names
-		WHERE NOT EXISTS (SELECT 1 FROM files f WHERE f.name_idx = idx)
-	`).Exec()
-	if err != nil {
-		return wrap(err, "delete names")
+	for _, t := range []struct{ table, column string }{
+		{"file_names", "name_idx"},
+		{"file_versions", "version_idx"},
+	} {
+		var affected int64
+		column := t.column
+		unreferenced := `NOT EXISTS (SELECT 1 FROM files f WHERE f.` + column + ` = ` + t.table + `.idx)`
+		var candidates []int64
+		prepare := func(lo, hi int64) (bool, error) {
+			candidates = candidates[:0]
+			if err := fdb.sql.SelectContext(ctx, &candidates, `
+				SELECT idx FROM `+t.table+`
+				WHERE idx >= ? AND idx < ? AND `+unreferenced, lo, hi); err != nil {
+				return false, err
+			}
+			return len(candidates) > 0, nil
+		}
+		err := gcLiveChunks(ctx, fdb, t.table, "idx", prepare, func(lo, hi int64) (int64, error) {
+			// Only the candidates found without the lock, rechecked: a
+			// row referenced since stays.
+			var n int64
+			for batch := range slices.Chunk(candidates, gcCandidateBatch) {
+				q := `DELETE FROM ` + t.table + ` WHERE idx IN (?` + strings.Repeat(`,?`, len(batch)-1) + `) AND ` + unreferenced
+				args := make([]any, len(batch))
+				for i, k := range batch {
+					args[i] = k
+				}
+				res, err := fdb.sql.ExecContext(ctx, q, args...)
+				if err != nil {
+					return n, err
+				}
+				c, err := res.RowsAffected()
+				n += c
+				if err != nil {
+					return n, err
+				}
+			}
+			affected += n
+			return n, nil
+		})
+		if err != nil {
+			return wrap(err, "delete "+t.table)
+		}
+		l.DebugContext(ctx, "Removed unreferenced rows", "table", t.table, "affected", affected)
 	}
-	if aff, err := res.RowsAffected(); err == nil {
-		l.DebugContext(ctx, "Removed old file names", "affected", aff)
-	}
-
-	res, err = fdb.stmt(`
-		DELETE FROM file_versions
-		WHERE NOT EXISTS (SELECT 1 FROM files f WHERE f.version_idx = idx)
-	`).Exec()
-	if err != nil {
-		return wrap(err, "delete versions")
-	}
-	if aff, err := res.RowsAffected(); err == nil {
-		l.DebugContext(ctx, "Removed old file versions", "affected", aff)
-	}
-
 	return nil
 }
 
-func garbageCollectOldDeletedLocked(ctx context.Context, fdb *folderDB) error {
+// gcLiveChunks runs fn over [lo, hi) key spans of a live table, up to the
+// maximum key at the start, holding updateLock for one span at a time.
+// Rows added later have higher keys and wait for the next run. key is the
+// table's INTEGER PRIMARY KEY. Before this, the deleted-file and
+// name/version GC each held updateLock for one statement over the whole
+// table: on yarlung (2026-11-26, 18.8M files rows, 12.9M names) a run held
+// it for over 30 min, with the folder's Serve loop and the index receiver
+// queued behind it, and a stop in that window overran its budget because
+// the statements ignored ctx.
+//
+// A span is a number of rows, not of keys: its end is the key of the
+// rows-th row from lo, found outside the lock. Key density varies by
+// orders of magnitude (yarlung 2026-11-29: [0, 2.1M) of files.sequence
+// held 18,668 rows, [50.9M, 59.2M) 5,568,596), and a span sized in keys
+// doubled across the sparse range, then landed on the dense one: spans
+// that deleted nothing held the lock for 30-60 s. The cost of a span is
+// the rows it touches, mostly cold pages (564,659 rows: 28.8 s cold, 0.08 s
+// warm); the bounding walk reads them as a WAL reader, so the span itself
+// runs on warm pages under the lock.
+//
+// The row count adapts to gcLiveHoldTarget from the measured hold of the
+// previous span: it doubles while a span holds the lock for under half the
+// target and halves when one exceeds it. fn returns the number of rows it
+// changed.
+//
+// prepare, when not nil, runs on each span without the lock and reports
+// whether fn has anything to do; a span without work never takes the lock
+// and leaves the row count as it is (no hold was measured). The
+// name/version GC finds its candidates there: deciding that a name is
+// unreferenced probes the files index once per row, and on a cold yarlung
+// those probes held the lock 11.6-17.4 s per span for 0-37 deleted rows
+// (2026-11-30 00:42, 8,155 to 32,768 file_versions rows per span; the same
+// query warm took 0.07 s).
+func gcLiveChunks(ctx context.Context, fdb *folderDB, table, key string, prepare func(lo, hi int64) (bool, error), fn func(lo, hi int64) (int64, error)) error {
+	var maxKey int64
+	if err := fdb.sql.GetContext(ctx, &maxKey, `SELECT COALESCE(MAX(`+key+`), 0) FROM `+table); err != nil {
+		return err
+	}
+	boundQuery := `SELECT ` + key + ` FROM ` + table + ` WHERE ` + key + ` >= ? ORDER BY ` + key + ` LIMIT 1 OFFSET ?`
+	rows := max(gcLiveSpanStart, 1)
+	for lo := int64(0); lo <= maxKey; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Without the lock: the end of the span is the key rows past lo,
+		// or past the run's maximum when fewer rows remain.
+		hi := maxKey + 1
+		var next int64
+		switch err := fdb.sql.GetContext(ctx, &next, boundQuery, lo, rows); {
+		case err == nil:
+			hi = min(next, hi)
+		case !errors.Is(err, sql.ErrNoRows):
+			return err
+		}
+		if prepare != nil {
+			work, err := prepare(lo, hi)
+			if err != nil {
+				return err
+			}
+			if !work {
+				// No lock taken, no hold measured: the row count stays.
+				lo = hi
+				continue
+			}
+		}
+		fdb.updateLock.Lock()
+		t0 := time.Now()
+		n, err := fn(lo, hi)
+		fdb.updateLock.Mark(fmt.Sprintf("span[%d,%d)budget=%d rows=%d", lo, hi, rows, n))
+		if err == nil && n > 0 {
+			// Readers between chunks must not see need counts cached from
+			// before the rows this chunk dropped.
+			fdb.invalidateNeedCounts()
+		}
+		held := time.Since(t0)
+		fdb.updateLock.Unlock()
+		if err != nil {
+			return err
+		}
+		if gcLiveChunkHook != nil {
+			gcLiveChunkHook()
+		}
+		lo = hi
+		switch {
+		case held > gcLiveHoldTarget:
+			rows = max(rows/2, 1)
+		case held < gcLiveHoldTarget/2:
+			rows *= 2
+		}
+	}
+	return nil
+}
+
+func garbageCollectOldDeleted(ctx context.Context, fdb *folderDB) error {
 	l := slog.With("folder", fdb.folderID, "fdb", fdb.baseName)
 	if fdb.deleteRetention <= 0 {
 		slog.DebugContext(ctx, "Delete retention is infinite, skipping cleanup")
@@ -248,73 +457,87 @@ func garbageCollectOldDeletedLocked(ctx context.Context, fdb *folderDB) error {
 	// Remove deleted files that are marked as not needed (we have processed
 	// them) and they were deleted more than MaxDeletedFileAge ago.
 	// Keep the local high-water mark reachable by the index sender.
-	// Dropping rows can change what a device is counted as needing.
-	defer fdb.invalidateNeedCounts()
 	l.DebugContext(ctx, "Forgetting deleted files", "retention", fdb.deleteRetention)
 	cutoff := time.Now().Add(-fdb.deleteRetention).UnixNano()
+	var affected int64
+	err := gcLiveChunks(ctx, fdb, "files", "sequence", nil, func(lo, hi int64) (int64, error) {
+		n, err := garbageCollectOldDeletedSpan(ctx, fdb, recvEncModified, cutoff, lo, hi)
+		affected += n
+		return n, err
+	})
+	if err != nil {
+		return err
+	}
+	l.DebugContext(ctx, "Removed old deleted file records", "affected", affected)
+	return nil
+}
+
+// garbageCollectOldDeletedSpan drops the old deleted rows with a sequence in
+// [lo, hi). The caller holds updateLock; this must not take it again
+// (sync.Mutex is not reentrant: a re-lock self-deadlocks the GC service and
+// wedges every later Update, observed live as a phantom connection whose
+// dispatcherLoop blocked in Update forever).
+func garbageCollectOldDeletedSpan(ctx context.Context, fdb *folderDB, recvEncModified time.Duration, cutoff, lo, hi int64) (int64, error) {
 	if !fdb.needBuilt.Load() {
-		res, err := fdb.stmt(`
+		res, err := fdb.sql.ExecContext(ctx, fdb.expandTemplateVars(`
 			DELETE FROM files
-			WHERE deleted
+			WHERE sequence >= ? AND sequence < ?
+				AND deleted
 				AND modified != ?
 				AND modified < ?
 				AND local_flags & {{.FlagLocalNeeded}} == 0
 				AND sequence NOT IN (
 					SELECT sequence FROM indexids WHERE device_idx = {{.LocalDeviceIdx}}
 				)
-		`).Exec(recvEncModified, cutoff)
+		`), lo, hi, recvEncModified, cutoff)
 		if err != nil {
-			return wrap(err)
+			return 0, err
 		}
-		if aff, err := res.RowsAffected(); err == nil {
-			l.DebugContext(ctx, "Removed old deleted file records", "affected", aff)
-		}
-		return nil
+		return res.RowsAffected()
 	}
 
 	// With the need tables maintained, dropping rows must be followed by a
 	// per-name recalc: the dropped row may have carried the global flag or
 	// been the row that satisfied a device's need. Receive-encrypted rows
 	// (fixed sentinel timestamp) and rows still referenced by the index
-	// sender's high-water mark are never dropped. The caller already holds
-	// updateLock (hence the Locked suffix): re-taking it here self-deadlocks
-	// the GC service and wedges every later Update, which was observed live
-	// as a phantom connection whose dispatcherLoop blocked in Update forever.
+	// sender's high-water mark are never dropped.
 	tx, err := fdb.sql.BeginTxx(ctx, nil)
 	if err != nil {
-		return wrap(err)
+		return 0, err
 	}
 	defer tx.Rollback() //nolint:errcheck
 	txp := &txPreparedStmts{Tx: tx}
 	var names []string
-	if err := txp.Select(&names, `
+	if err := txp.SelectContext(ctx, &names, `
 		SELECT DISTINCT n.name FROM files f
 		INNER JOIN file_names n ON n.idx = f.name_idx
-		WHERE f.deleted AND f.modified != ? AND f.modified < ? AND f.local_flags & ? = 0
+		WHERE f.sequence >= ? AND f.sequence < ?
+			AND f.deleted AND f.modified != ? AND f.modified < ? AND f.local_flags & ? = 0
 			AND f.sequence NOT IN (SELECT sequence FROM indexids WHERE device_idx = ?)
-	`, recvEncModified, cutoff, protocol.FlagLocalNeeded, fdb.localDeviceIdx); err != nil {
-		return wrap(err)
+	`, lo, hi, recvEncModified, cutoff, protocol.FlagLocalNeeded, fdb.localDeviceIdx); err != nil {
+		return 0, err
 	}
-	res, err := txp.Exec(`
+	if len(names) == 0 {
+		return 0, nil
+	}
+	res, err := txp.ExecContext(ctx, `
 		DELETE FROM files
-		WHERE deleted AND modified != ? AND modified < ? AND local_flags & ? = 0
+		WHERE sequence >= ? AND sequence < ?
+			AND deleted AND modified != ? AND modified < ? AND local_flags & ? = 0
 			AND sequence NOT IN (SELECT sequence FROM indexids WHERE device_idx = ?)
-	`, recvEncModified, cutoff, protocol.FlagLocalNeeded, fdb.localDeviceIdx)
+	`, lo, hi, recvEncModified, cutoff, protocol.FlagLocalNeeded, fdb.localDeviceIdx)
 	if err != nil {
-		return wrap(err)
+		return 0, err
 	}
 	for _, name := range names {
 		if err := fdb.recalcGlobalForFile(txp, name); err != nil {
-			return wrap(err)
+			return 0, err
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return wrap(err)
+	if err := txp.Commit(); err != nil {
+		return 0, err
 	}
-	if aff, err := res.RowsAffected(); err == nil {
-		l.DebugContext(ctx, "Removed old deleted file records", "affected", aff)
-	}
-	return nil
+	return res.RowsAffected()
 }
 
 // garbageCollectBlocklistsAndBlocks removes blocklists and blocks not
@@ -392,99 +615,184 @@ func garbageCollectBlocklistsAndBlocks(ctx context.Context, fdb *folderDB) error
 // unbatched transaction over a large queue holds the lock for many minutes on
 // a multi-million-name folder, wedging every Update behind it; observed live
 // on yarlung 2026-10-13 as a ~10 minute stall that parked a connection
-// dispatcher long enough to recreate the phantom-connection state. The blocks
-// delete is index-driven (schema 61), so a batch costs milliseconds.
+// dispatcher long enough to recreate the phantom-connection state.
+//
+// The queue is walked once per run in hash order from a cursor, and every
+// hash in a batch leaves it: a hash no file references has its blocklist
+// and blocks deleted, and a hash some file still references is dropped,
+// because every path that later removes that reference (replace, drop
+// device, drop names) enqueues it again. Before, still-referenced hashes
+// stayed queued and every batch was read from the head: on yarlung
+// (2026-11-30, 1,128,870 queued) 9,996 of the first 10,000 were still
+// referenced, each run re-read that head, deleted almost nothing and
+// stopped ("made no progress"), and the batch held updateLock 1m54.98s
+// (blocklists(118 of 10000)=10.956s blocks(2222)=1m43.94s), as it had at
+// 2026-11-29 08:21 (1m56.8s). The deletes under the lock recheck the
+// reference, so a wrong classification can only keep a row, never delete
+// a referenced one.
+//
+// Each batch is classified and its blocklist and block rows read without
+// the lock, so the locked deletes run on warm pages. The batch size
+// adapts to gcLiveHoldTarget like gcLiveChunks, up to gcRetiredBatchSize,
+// and the size a run ends with is where the next run starts (one hash for
+// the first run of the process). An oversized batch shrinks the next one
+// in proportion to its hold. The size used to restart at the full batch
+// on every run and only halve after a batch had held the lock: on yarlung
+// 2026-12-02 20:00:08 the first batch
+// held updateLock 6m4.1s with 63 writers waiting (blocklists(9009 of
+// 10000)=29.99s blocks(40133)=3m8.32s commit=2m4.898s), the second, at
+// 5,000, 3m45.4s; earlier runs that day opened with 41.1 s and 42.0 s.
 func garbageCollectRetiredBlocklists(ctx context.Context, fdb *folderDB, conn *sqlx.Conn) error {
 	l := slog.With("folder", fdb.folderID, "db", fdb.baseName, "table", "gc_retired_blocklists")
 	t0 := time.Now()
-	var totalLists, totalBlocks int64
+	var totalLists, totalBlocks, totalReferenced int64
 
+	size := min(max(fdb.gcRetiredBatch.Load(), 1), int64(max(gcRetiredBatchSize, 1)))
+	after := []byte{}
 	for {
-		fdb.updateLock.Lock()
-
-		var batch [][]byte
-		if err := conn.SelectContext(ctx, &batch, `SELECT blocklist_hash FROM gc_retired_blocklists ORDER BY blocklist_hash LIMIT ?`, gcRetiredBatchSize); err != nil {
-			fdb.updateLock.Unlock()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Without the lock: the next batch after the cursor, with whether
+		// a file references each hash, and a read of the rows the locked
+		// deletes will touch.
+		var batch []struct {
+			Hash       []byte `db:"blocklist_hash"`
+			Referenced bool   `db:"referenced"`
+		}
+		if err := conn.SelectContext(ctx, &batch, `
+			SELECT q.blocklist_hash,
+				EXISTS (SELECT 1 FROM files f WHERE f.blocklist_hash = q.blocklist_hash) AS referenced
+			FROM gc_retired_blocklists q
+			WHERE q.blocklist_hash > ?
+			ORDER BY q.blocklist_hash LIMIT ?`, after, size); err != nil {
 			return wrap(err, "select retired batch")
 		}
 		if len(batch) == 0 {
-			fdb.updateLock.Unlock()
 			break
 		}
-
-		tx, err := conn.BeginTxx(ctx, nil)
-		if err != nil {
-			fdb.updateLock.Unlock()
-			return wrap(err)
+		after = batch[len(batch)-1].Hash
+		all := make([][]byte, len(batch))
+		var unreferenced [][]byte
+		for i, b := range batch {
+			all[i] = b.Hash
+			if !b.Referenced {
+				unreferenced = append(unreferenced, b.Hash)
+			}
+		}
+		if len(unreferenced) > 0 {
+			// Columns outside the indexes, so the read pulls the table
+			// pages the deletes rewrite, not only the index pages.
+			in, args := blobInClause(unreferenced)
+			var warm sql.NullInt64
+			if err := conn.GetContext(ctx, &warm, `
+				SELECT (SELECT sum(length(blprotobuf)) FROM blocklists WHERE blocklist_hash IN (`+in+`))
+				     + (SELECT sum(size) FROM blocks WHERE blocklist_hash IN (`+in+`))`, append(args, args...)...); err != nil {
+				return wrap(err, "read retired rows")
+			}
 		}
 
-		in, args := blobInClause(batch)
-		deletedLists, err := execRowsAffected(ctx, tx, `
-			DELETE FROM blocklists
-			WHERE blocklist_hash IN (`+in+`)
-			  AND NOT EXISTS (
-				SELECT 1 FROM files WHERE files.blocklist_hash = blocklists.blocklist_hash
-			  )`, args)
+		fdb.updateLock.Lock()
+		heldFrom := time.Now()
+		deletedLists, deletedBlocks, dropped, err := gcRetiredBatchLocked(ctx, fdb, conn, all, unreferenced)
+		held := time.Since(heldFrom)
+		fdb.updateLock.Unlock()
 		if err != nil {
-			_ = tx.Rollback()
-			fdb.updateLock.Unlock()
-			return wrap(err, "delete retired blocklists")
+			return err
 		}
 		totalLists += deletedLists
-
-		deletedBlocks, err := execRowsAffected(ctx, tx, `
-			DELETE FROM blocks
-			WHERE blocklist_hash IN (`+in+`)
-			  AND NOT EXISTS (
-				SELECT 1 FROM files WHERE files.blocklist_hash = blocks.blocklist_hash
-			  )`, args)
-		if err != nil {
-			_ = tx.Rollback()
-			fdb.updateLock.Unlock()
-			return wrap(err, "delete retired blocks")
-		}
 		totalBlocks += deletedBlocks
-
-		// A queue row is done when nothing remains in either table; rows
-		// still referenced stay queued for a later run. Restricting the
-		// cleanup to the batch keeps the statement small.
-		if _, err := tx.ExecContext(ctx, `
-			DELETE FROM gc_retired_blocklists
-			WHERE blocklist_hash IN (`+in+`)
-			AND NOT EXISTS (
-				SELECT 1 FROM blocklists WHERE blocklists.blocklist_hash = gc_retired_blocklists.blocklist_hash
-			)
-			AND NOT EXISTS (
-				SELECT 1 FROM blocks WHERE blocks.blocklist_hash = gc_retired_blocklists.blocklist_hash
-			)`, args...); err != nil {
-			_ = tx.Rollback()
-			fdb.updateLock.Unlock()
-			return wrap(err, "delete retired queue")
-		}
-
-		if err := tx.Commit(); err != nil {
-			fdb.updateLock.Unlock()
-			return wrap(err, "commit retired gc")
-		}
-		fdb.updateLock.Unlock()
-
-		// Hashes whose blocklists are still referenced never leave the
-		// queue; if a whole batch made no progress we would spin on it
-		// forever, so stop and let the next periodic run retry.
-		if deletedLists == 0 && deletedBlocks == 0 {
-			l.DebugContext(ctx, "Retired GC batch made no progress, deferring rest to next run", "batch", len(batch))
-			break
-		}
+		totalReferenced += dropped
 
 		// Test hook: runs with updateLock released, between batches. Lets
 		// tests deterministically interleave an update. Nil in production.
 		if gcRetiredBatchHook != nil {
 			gcRetiredBatchHook()
 		}
+		switch {
+		case held > gcLiveHoldTarget:
+			// Shrink in proportion to the overshoot: halving after the 6m4s
+			// batch above still left 3m45s for the next one.
+			size = max(int64(float64(size)*float64(gcLiveHoldTarget)/float64(held)), 1)
+		case held < gcLiveHoldTarget/2:
+			size = min(size*2, int64(max(gcRetiredBatchSize, 1)))
+		}
+		fdb.gcRetiredBatch.Store(size)
 	}
 
-	l.DebugContext(ctx, "Retired GC", "runtime", time.Since(t0), "blocklists", totalLists, "blocks", totalBlocks)
+	l.DebugContext(ctx, "Retired GC", "runtime", time.Since(t0), "blocklists", totalLists, "blocks", totalBlocks, "stillReferenced", totalReferenced)
 	return nil
+}
+
+// gcRetiredBatchLocked deletes the blocklists and blocks of the batch's
+// unreferenced hashes and removes every batch hash from the queue that is
+// either still referenced or fully deleted, in one transaction. The caller
+// holds updateLock. Returns blocklists and blocks deleted and queue rows
+// dropped as still referenced.
+func gcRetiredBatchLocked(ctx context.Context, fdb *folderDB, conn *sqlx.Conn, all, unreferenced [][]byte) (int64, int64, int64, error) {
+	tx, err := conn.BeginTxx(ctx, nil)
+	if err != nil {
+		return 0, 0, 0, wrap(err)
+	}
+	defer tx.Rollback() //nolint:errcheck
+
+	var deletedLists, deletedBlocks int64
+	if len(unreferenced) > 0 {
+		in, args := blobInClause(unreferenced)
+		deletedLists, err = execRowsAffected(ctx, tx, `
+			DELETE FROM blocklists
+			WHERE blocklist_hash IN (`+in+`)
+			  AND NOT EXISTS (
+				SELECT 1 FROM files WHERE files.blocklist_hash = blocklists.blocklist_hash
+			  )`, args)
+		if err != nil {
+			return 0, 0, 0, wrap(err, "delete retired blocklists")
+		}
+		fdb.updateLock.Mark(fmt.Sprintf("blocklists(%d of %d)", deletedLists, len(all)))
+
+		deletedBlocks, err = execRowsAffected(ctx, tx, `
+			DELETE FROM blocks
+			WHERE blocklist_hash IN (`+in+`)
+			  AND NOT EXISTS (
+				SELECT 1 FROM files WHERE files.blocklist_hash = blocks.blocklist_hash
+			  )`, args)
+		if err != nil {
+			return 0, 0, 0, wrap(err, "delete retired blocks")
+		}
+		fdb.updateLock.Mark(fmt.Sprintf("blocks(%d)", deletedBlocks))
+	}
+
+	// Every batch hash leaves the queue: referenced ones are re-enqueued by
+	// whatever removes their last reference; the rest are gone from both
+	// tables now.
+	in, args := blobInClause(all)
+	dropped, err := execRowsAffected(ctx, tx, `
+		DELETE FROM gc_retired_blocklists
+		WHERE blocklist_hash IN (`+in+`)
+		  AND EXISTS (
+			SELECT 1 FROM files WHERE files.blocklist_hash = gc_retired_blocklists.blocklist_hash
+		  )`, args)
+	if err != nil {
+		return 0, 0, 0, wrap(err, "drop referenced retired")
+	}
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM gc_retired_blocklists
+		WHERE blocklist_hash IN (`+in+`)
+		AND NOT EXISTS (
+			SELECT 1 FROM blocklists WHERE blocklists.blocklist_hash = gc_retired_blocklists.blocklist_hash
+		)
+		AND NOT EXISTS (
+			SELECT 1 FROM blocks WHERE blocks.blocklist_hash = gc_retired_blocklists.blocklist_hash
+		)`, args...); err != nil {
+		return 0, 0, 0, wrap(err, "delete retired queue")
+	}
+	fdb.updateLock.Mark(fmt.Sprintf("queue(%d referenced)", dropped))
+
+	if err := tx.Commit(); err != nil {
+		return 0, 0, 0, wrap(err, "commit retired gc")
+	}
+	fdb.updateLock.Mark("commit")
+	return deletedLists, deletedBlocks, dropped, nil
 }
 
 // blobInClause returns an "?, ?, ..." placeholder string with one slot per
