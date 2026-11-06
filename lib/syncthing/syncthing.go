@@ -74,6 +74,10 @@ type App struct {
 	stopped           chan struct{}
 	dbService         db.DBService
 
+	// maintPlan caches today's maintenance window (maintenance.go); only
+	// the maintenance loop goroutine touches it.
+	maintPlan *maintenancePlan
+
 	// Access to internals for direct users of this package. Note that the interface in Internals is unstable!
 	Internals *Internals
 }
