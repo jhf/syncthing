@@ -276,34 +276,73 @@ func (h *Hist) Pick(day time.Time) (time.Time, int) {
 	return time.Date(y, m, d, 0, minute, 0, 0, day.Location()), runLen
 }
 
-func (h *Hist) pickMinuteLocked(day time.Time) (int, int) {
-	defaultStart := defaultIdleStartMin
-	defaultLen := defaultIdleEndMin - defaultIdleStartMin
-	if len(h.Days) < minDaysForPrediction {
-		return defaultStart, defaultLen
+// PickFor returns the start of the quietest window of needMin minutes on
+// the local calendar day of `day`: the minute range whose summed predicted
+// activity is lowest. A job that needs needMin minutes thus gets the
+// stretch that fits it best even where the day's quiet is fragmented,
+// which a longest-near-minimum run cannot promise: on yarlung (2026-11-28)
+// that run was 13 minutes inside a five-hour quiet evening. There is no
+// jitter: it would move the job off the window it was sized for. With too
+// little history the default sleep window's start is used.
+func (h *Hist) PickFor(day time.Time, needMin int) time.Time {
+	needMin = min(max(needMin, 1), minutesPerDay)
+	h.mu.Lock()
+	minute := defaultIdleStartMin
+	if score, ok := h.scoreLocked(day); ok {
+		var sum uint64
+		for i := 0; i < needMin; i++ {
+			sum += score[i]
+		}
+		best := sum
+		minute = 0
+		for s := 1; s < minutesPerDay; s++ {
+			sum += score[(s+needMin-1)%minutesPerDay]
+			sum -= score[s-1]
+			if sum < best {
+				best, minute = sum, s
+			}
+		}
 	}
+	h.mu.Unlock()
+	y, m, d := day.Date()
+	return time.Date(y, m, d, 0, minute, 0, 0, day.Location())
+}
 
-	// Smoothed minute-of-day score plus this weekday's hourly weight.
+// scoreLocked is the predicted activity per minute of the day: the
+// smoothed minute-of-day count plus this weekday's hourly weight. It
+// reports false when there is too little history to predict from.
+func (h *Hist) scoreLocked(day time.Time) ([minutesPerDay]uint64, bool) {
 	var score [minutesPerDay]uint64
+	if len(h.Days) < minDaysForPrediction {
+		return score, false
+	}
 	weekday := int(day.Weekday())
+	var total uint64
 	for m := 0; m < minutesPerDay; m++ {
 		var sum uint64
 		for k := -smoothRadiusMin; k <= smoothRadiusMin; k++ {
 			sum += h.MinuteOfDay[(m+k+minutesPerDay)%minutesPerDay]
 		}
 		score[m] = sum + h.HourOfWeek[weekday*24+m/60]
+		total += score[m]
+	}
+	return score, total > 0
+}
+
+func (h *Hist) pickMinuteLocked(day time.Time) (int, int) {
+	defaultStart := defaultIdleStartMin
+	defaultLen := defaultIdleEndMin - defaultIdleStartMin
+	score, ok := h.scoreLocked(day)
+	if !ok {
+		return defaultStart, defaultLen
 	}
 
-	var total, minScore uint64
+	var minScore uint64
 	minScore = ^uint64(0)
 	for _, s := range score {
-		total += s
 		if s < minScore {
 			minScore = s
 		}
-	}
-	if total == 0 {
-		return defaultStart, defaultLen
 	}
 
 	// Longest run at or near the minimum, circular via array doubling.
