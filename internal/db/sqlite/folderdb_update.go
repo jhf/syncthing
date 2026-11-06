@@ -59,6 +59,7 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
 		if err := s.backfillNeedForDevice(txp, deviceIdx); err != nil {
 			return wrap(err)
 		}
+		s.updateLock.Mark("backfill")
 	}
 
 	//nolint:sqlclosecheck
@@ -114,6 +115,7 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
 	}
 
 	var prevRemoteSeq int64
+	s.updateLock.Mark("begin")
 	for i, f := range fs {
 		f.Name = osutil.NormalizedFilename(f.Name)
 
@@ -198,11 +200,14 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
 		}
 	}
 
+	s.updateLock.Mark(fmt.Sprintf("rows(%d)", len(fs)))
 	if err := tx.Commit(); err != nil {
 		return wrap(err)
 	}
+	s.updateLock.Mark("commit")
 
 	s.periodicCheckpointLocked(fs)
+	s.updateLock.Mark("checkpoint")
 	return nil
 }
 
