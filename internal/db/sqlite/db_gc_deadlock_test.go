@@ -8,13 +8,16 @@ package sqlite
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
+
+	"github.com/syncthing/syncthing/lib/protocol"
 )
 
-// garbageCollectOldDeletedLocked is called by the periodic GC service with
-// updateLock already held (hence the Locked suffix). When the need tables
-// are built it must not re-acquire that mutex: sync.Mutex is not reentrant,
+// dropOldDeletedLocked is called by gcLiveChunks with updateLock
+// already held. When the need tables are built it must not re-acquire that
+// mutex: sync.Mutex is not reentrant,
 // so re-locking self-deadlocks the GC service while it keeps holding the
 // lock, and every later folderDB.Update (folder scans, incoming index
 // updates) wedges behind it. Observed live on yarlung 2026-10-12: a
@@ -44,13 +47,27 @@ func TestGCDeletedWithNeedTrackingDoesNotSelfDeadlock(t *testing.T) {
 	}
 	fdb.needBuilt.Store(true)
 
-	// Production call pattern: the periodic service holds updateLock.
+	file := genFile("f", 1, 1)
+	file.SetDeleted(1)
+	if err := sdb.Update(folderID, protocol.DeviceID{1}, []protocol.FileInfo{file}); err != nil {
+		t.Fatal(err)
+	}
+	var seqs []int64
+	if err := fdb.sql.Select(&seqs, `SELECT sequence FROM files`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Production call pattern: gcLiveBatch holds updateLock.
 	fdb.updateLock.Lock()
 	defer fdb.updateLock.Unlock()
 
 	done := make(chan error, 1)
 	go func() {
-		done <- garbageCollectOldDeletedLocked(context.Background(), fdb)
+		n, err := dropOldDeletedLocked(context.Background(), fdb, time.Now().Add(time.Hour).UnixNano(), seqs)
+		if err == nil && n != 1 {
+			err = fmt.Errorf("dropped %d rows, want 1", n)
+		}
+		done <- err
 	}()
 
 	select {
@@ -59,6 +76,6 @@ func TestGCDeletedWithNeedTrackingDoesNotSelfDeadlock(t *testing.T) {
 			t.Fatal(err)
 		}
 	case <-time.After(10 * time.Second):
-		t.Fatal("garbageCollectOldDeletedLocked deadlocked: it must not re-acquire updateLock")
+		t.Fatal("dropOldDeletedLocked deadlocked: it must not re-acquire updateLock")
 	}
 }
