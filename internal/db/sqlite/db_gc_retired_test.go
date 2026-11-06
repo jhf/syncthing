@@ -141,8 +141,9 @@ func TestGCRetiredBlocklistsReleasesLockBetweenBatches(t *testing.T) {
 		t.Errorf("collected H1 still queued: %d rows", n)
 	}
 
-	// H2 was revived mid-run: its blocklist and blocks must survive, and
-	// its queue row remains for a later run.
+	// H2 was revived mid-run: its blocklist and blocks must survive. Its
+	// queue row is dropped; whatever later removes the reference enqueues
+	// it again.
 	if err := fdb.sql.Get(&n, `SELECT count(*) FROM blocklists WHERE blocklist_hash = ?`, h2); err != nil {
 		t.Fatal(err)
 	}
@@ -217,5 +218,96 @@ func TestGCRetiredBlocklistsMultiBatchCompletion(t *testing.T) {
 		if n != 0 {
 			t.Errorf("%s = %d, want 0", q, n)
 		}
+	}
+}
+
+// Still-referenced hashes at the head of the queue must not stop the run:
+// every batch hash leaves the queue (referenced ones are re-enqueued by
+// whatever later removes the reference) and the walk continues to the
+// unreferenced hashes behind them. Before, each run re-read the head,
+// found it all referenced, deleted nothing and stopped ("made no
+// progress"); on yarlung 2026-11-30 9,996 of the first 10,000 queued
+// hashes were still referenced, so the 1.1M-row queue never drained and
+// each run held updateLock ~1m55s probing the same head.
+func TestGCRetiredBlocklistsWalksPastReferencedHead(t *testing.T) {
+	// Not parallel: mutates gcRetiredBatchSize.
+
+	sdb, err := Open(t.TempDir(), WithDeleteRetention(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := sdb.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	fdb, err := sdb.getFolderDB(folderID, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := fdb.sql.Exec(`INSERT INTO devices (idx, device_id) VALUES (999, 'test-device')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fdb.sql.Exec(`INSERT INTO file_versions (idx, version) VALUES (999, 'v1')`); err != nil {
+		t.Fatal(err)
+	}
+	// Hashes 0x01..0x04 are referenced by a file, 0x05..0x06 are not.
+	for i := 1; i <= 6; i++ {
+		h := []byte{byte(i)}
+		if _, err := fdb.sql.Exec(`INSERT INTO blocklists (blocklist_hash, blprotobuf) VALUES (?, ?)`, h, []byte{0x01}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fdb.sql.Exec(`INSERT INTO blocks (hash, blocklist_hash, idx, offset, size) VALUES (?, ?, 0, 0, 128)`, []byte{0xaa, byte(i)}, h); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fdb.sql.Exec(`INSERT INTO gc_retired_blocklists (blocklist_hash) VALUES (?)`, h); err != nil {
+			t.Fatal(err)
+		}
+		if i <= 4 {
+			if _, err := fdb.sql.Exec(`INSERT INTO file_names (idx, name) VALUES (?, ?)`, i, string(rune('a'+i))); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fdb.sql.Exec(`INSERT INTO files (device_idx, name_idx, type, modified, size, version_idx, deleted, local_flags, blocklist_hash) VALUES (999, ?, 0, 0, 128, 999, 0, 0, ?)`, i, h); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	oldSize := gcRetiredBatchSize
+	gcRetiredBatchSize = 2 // the first two batches are all referenced
+	defer func() { gcRetiredBatchSize = oldSize }()
+
+	conn, err := fdb.sql.Connx(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := garbageCollectRetiredBlocklists(context.Background(), fdb, conn); err != nil {
+		t.Fatal(err)
+	}
+
+	count := func(q string, args ...any) int {
+		t.Helper()
+		var n int
+		if err := fdb.sql.Get(&n, q, args...); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if n := count(`SELECT count(*) FROM blocklists WHERE blocklist_hash IN (x'05', x'06')`); n != 0 {
+		t.Errorf("unreferenced blocklists behind a referenced queue head survived the run: %d of 2", n)
+	}
+	if n := count(`SELECT count(*) FROM blocks WHERE blocklist_hash IN (x'05', x'06')`); n != 0 {
+		t.Errorf("unreferenced blocks behind a referenced queue head survived the run: %d of 2", n)
+	}
+	if n := count(`SELECT count(*) FROM gc_retired_blocklists`); n != 0 {
+		t.Errorf("queue not drained: %d rows left", n)
+	}
+	if n := count(`SELECT count(*) FROM blocklists WHERE blocklist_hash IN (x'01', x'02', x'03', x'04')`); n != 4 {
+		t.Errorf("referenced blocklists lost: %d of 4 left", n)
+	}
+	if n := count(`SELECT count(*) FROM blocks WHERE blocklist_hash IN (x'01', x'02', x'03', x'04')`); n != 4 {
+		t.Errorf("referenced blocks lost: %d of 4 left", n)
 	}
 }
