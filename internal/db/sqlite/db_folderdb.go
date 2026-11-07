@@ -233,6 +233,17 @@ func (s *DB) AllLocalFilesWithPrefix(folder string, device protocol.DeviceID, pr
 	return fdb.AllLocalFilesWithPrefix(device, prefix)
 }
 
+func (s *DB) AllLocalFilesFrom(folder string, device protocol.DeviceID, prefix string, from db.LocalFilesCursor) (iter.Seq2[protocol.FileInfo, db.LocalFilesCursor], func() error) {
+	fdb, err := s.getFolderDB(folder, false)
+	if errors.Is(err, errNoSuchFolder) {
+		return func(yield func(protocol.FileInfo, db.LocalFilesCursor) bool) {}, func() error { return nil }
+	}
+	if err != nil {
+		return func(yield func(protocol.FileInfo, db.LocalFilesCursor) bool) {}, func() error { return err }
+	}
+	return fdb.AllLocalFilesFrom(device, prefix, from)
+}
+
 func (s *DB) AllLocalFilesWithBlocksHash(folder string, h []byte) (iter.Seq[db.FileMetadata], func() error) {
 	fdb, err := s.getFolderDB(folder, false)
 	if errors.Is(err, errNoSuchFolder) {

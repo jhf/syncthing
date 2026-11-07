@@ -1244,8 +1244,8 @@ func (b *scanBatch) noteFSCheck(name string, d time.Duration) {
 
 // timedSeq yields its items and adds the time spent inside it (producing
 // items, not consuming them) to spent.
-func timedSeq[T any](it iter.Seq2[T, error], spent *time.Duration) iter.Seq2[T, error] {
-	return func(yield func(T, error) bool) {
+func timedSeq[T, U any](it iter.Seq2[T, U], spent *time.Duration) iter.Seq2[T, U] {
+	return func(yield func(T, U) bool) {
 		t := time.Now()
 		for v, err := range it {
 			*spent += time.Since(t)
@@ -1591,9 +1591,14 @@ func (f *folder) scanSubdirsDeletedAndIgnored(ctx context.Context, subDirs []str
 	// on a 2.35M-entry folder). It runs in the serve goroutine like the walk
 	// above, so without servicing it starves queued pulls and watch events just
 	// the same - a removal watched at the start of the sweep was indexed only
-	// when the whole scan ended. The database iterator is a snapshot, so it
-	// stays valid across servicing, and unlike the walk there is nothing to
-	// resume: the loop simply continues after the queued work is done.
+	// when the whole scan ended. No read may stay open across the servicing:
+	// a reader's snapshot stops every WAL checkpoint at it (yarlung
+	// 2026-12-07: a 1h7m52s sweep pinned the WAL for its whole length, up to
+	// 105,124 frames). So each chunk is one read: at a boundary the sweep
+	// stops its read before the entry it has not processed yet, services the
+	// queued work, and reads on from the last processed entry, which also
+	// shows it what the serviced pull changed. Every read processes at least
+	// one entry, so the sweep progresses whatever the budget.
 	// The window starts at scanChunkBudget and doubles at each boundary that found no queued
 	// work, capped at maxAdaptiveScanChunkBudget; a boundary that serviced a pull or a watch
 	// batch snaps it back. The accounting below exists because the sweep's per-entry cost was
@@ -1608,187 +1613,207 @@ func (f *folder) scanSubdirsDeletedAndIgnored(ctx context.Context, subDirs []str
 
 outer:
 	for _, sub := range subDirs {
-		for fi, err := range timedSeq(itererr.Zip(f.db.AllLocalFilesWithPrefix(f.folderID, protocol.LocalDeviceID, sub)), &batch.sweepDBRead) {
-			entries++
-			batch.sweepEntries++
-			if err != nil {
-				return changes, err
-			}
+		var from db.LocalFilesCursor
+		for {
+			boundary := false
+			read := 0
+			readStart := time.Now()
+			it, errFn := f.db.AllLocalFilesFrom(f.folderID, protocol.LocalDeviceID, sub, from)
+			batch.sweepDBRead += time.Since(readStart)
+			for fi, next := range timedSeq(it, &batch.sweepDBRead) {
+				select {
+				case <-ctx.Done():
+					break outer
+				default:
+				}
 
-			select {
-			case <-ctx.Done():
-				break outer
-			default:
-			}
+				if read > 0 {
+					select {
+					case <-budget.C:
+						boundary = true
+					default:
+					}
+					if boundary {
+						break
+					}
+				}
+				read++
+				from = next
+				entries++
+				batch.sweepEntries++
 
-			select {
-			case <-budget.C:
-				// Hand back the scan's I/O token while servicing a pull, for the
-				// same deadlock reason as in the walk loop above.
-				boundaryStart := time.Now()
-				f.ioLimiter.Give(1)
-				pullRan, pullErr := f.serviceQueuedPull(ctx)
-				rescanRan, rescanErr := f.servicePullRescan(ctx)
-				watchRan, watchErr := f.serviceQueuedWatch(ctx)
-				f.serviceDripFlush()
-				f.serviceMetaFlush()
-				limitErr := f.ioLimiter.TakeWithContext(ctx, 1)
-				boundaryTime := time.Since(boundaryStart)
-				batch.noteServiced(boundaryTime, pullRan)
-				batch.sweepServiced += boundaryTime
-				chunkWall := boundaryStart.Sub(chunkStart)
-				perEntry := time.Duration(0)
-				if entries > 0 {
-					perEntry = (chunkWall - boundaryTime) / time.Duration(entries)
+				if err := batch.FlushIfFull(); err != nil {
+					return 0, err
 				}
-				f.sl.DebugContext(ctx, "Sweep chunk", slog.Int("entries", entries), slog.Int("marks", marks), slog.Duration("wall", chunkWall), slog.Duration("boundary", boundaryTime), slog.Duration("perEntry", perEntry), slog.Duration("window", window))
-				entries, marks = 0, 0
-				chunkStart = time.Now()
-				window = nextScanChunkBudget(window, true, pullRan || rescanRan || watchRan)
-				budget.Reset(window)
-				// The serviced pull moved the folder state (sync-preparing
-				// etc.), but this sweep is still running and, unlike the walk
-				// loop, does not set FolderScanning per iteration: restore the
-				// label here or the GUI reports e.g. "Preparing to Sync" for
-				// the rest of the sweep (observed: label stuck for the
-				// remaining 862s of a full sweep while all work was scan work).
-				f.setState(FolderScanning)
-				if pullErr != nil {
-					return changes, pullErr
-				}
-				if rescanErr != nil {
-					return changes, rescanErr
-				}
-				if watchErr != nil {
-					return changes, watchErr
-				}
-				if limitErr != nil {
-					return changes, limitErr
-				}
-			default:
-			}
 
-			if err := batch.FlushIfFull(); err != nil {
-				return 0, err
-			}
+				if ignoredParent != "" && !fs.IsParent(fi.Name, ignoredParent) {
+					for _, file := range toIgnore {
+						f.sl.DebugContext(ctx, "Marking file as ignored", slogutil.FilePath(file.Name))
+						nf := file
+						nf.SetIgnored()
+						if ok, err := batch.Update(nf); err != nil {
+							return 0, err
+						} else if ok {
+							changes++
+						}
+						if err := batch.FlushIfFull(); err != nil {
+							return 0, err
+						}
+					}
+					toIgnore = toIgnore[:0]
+					ignoredParent = ""
+				}
 
-			if ignoredParent != "" && !fs.IsParent(fi.Name, ignoredParent) {
-				for _, file := range toIgnore {
-					f.sl.DebugContext(ctx, "Marking file as ignored", slogutil.FilePath(file.Name))
-					nf := file
+				switch ignored := f.ignores.Match(fi.Name).IsIgnored(); {
+				case fi.IsIgnored() && ignored:
+					continue
+				case !fi.IsIgnored() && ignored:
+					// File was not ignored at last pass but has been ignored.
+					if fi.IsDirectory() {
+						// Delay ignoring as a child might be unignored.
+						toIgnore = append(toIgnore, fi)
+						if ignoredParent == "" {
+							// If the parent wasn't ignored already, set
+							// this path as the "highest" ignored parent
+							ignoredParent = fi.Name
+						}
+						continue
+					}
+
+					f.sl.DebugContext(ctx, "Marking file as ignored", slogutil.FilePath(fi.Name))
+					nf := fi
 					nf.SetIgnored()
 					if ok, err := batch.Update(nf); err != nil {
 						return 0, err
 					} else if ok {
 						changes++
 					}
-					if err := batch.FlushIfFull(); err != nil {
+
+				case fi.IsIgnored() && !ignored:
+					// Successfully scanned items are already un-ignored during
+					// the scan, so check whether it is deleted.
+					fallthrough
+				case !fi.IsIgnored() && !fi.IsDeleted() && !fi.IsUnsupported():
+					// The file is not ignored, deleted or unsupported. Lets check if
+					// it's still here. Simply stat:ing it won't do as there are
+					// tons of corner cases (e.g. parent dir->symlink, missing
+					// permissions)
+					checkStart := time.Now()
+					deleted := osutil.IsDeleted(f.mtimefs, fi.Name)
+					batch.noteFSCheck(fi.Name, time.Since(checkStart))
+					if !deleted {
+						if ignoredParent != "" {
+							// Don't ignore parents of this not ignored item
+							toIgnore = toIgnore[:0]
+							ignoredParent = ""
+						}
+						if changed, err := f.reconcileReceiveOnlyToGlobal(fi, batch); err != nil {
+							return 0, err
+						} else if changed {
+							changes++
+						}
+						continue
+					}
+					nf := fi
+					nf.SetDeleted(f.shortID)
+					nf.LocalFlags = f.localFlags
+					if fi.ShouldConflict() {
+						// We do not want to override the global version with
+						// the deleted file. Setting to an empty version makes
+						// sure the file gets in sync on the following pull.
+						nf.Version = protocol.Vector{}
+					}
+					f.sl.DebugContext(ctx, "Marking file as deleted", slogutil.FilePath(nf.Name))
+					marks++
+					if ok, err := batch.Update(nf); err != nil {
 						return 0, err
-					}
-				}
-				toIgnore = toIgnore[:0]
-				ignoredParent = ""
-			}
-
-			switch ignored := f.ignores.Match(fi.Name).IsIgnored(); {
-			case fi.IsIgnored() && ignored:
-				continue
-			case !fi.IsIgnored() && ignored:
-				// File was not ignored at last pass but has been ignored.
-				if fi.IsDirectory() {
-					// Delay ignoring as a child might be unignored.
-					toIgnore = append(toIgnore, fi)
-					if ignoredParent == "" {
-						// If the parent wasn't ignored already, set
-						// this path as the "highest" ignored parent
-						ignoredParent = fi.Name
-					}
-					continue
-				}
-
-				f.sl.DebugContext(ctx, "Marking file as ignored", slogutil.FilePath(fi.Name))
-				nf := fi
-				nf.SetIgnored()
-				if ok, err := batch.Update(nf); err != nil {
-					return 0, err
-				} else if ok {
-					changes++
-				}
-
-			case fi.IsIgnored() && !ignored:
-				// Successfully scanned items are already un-ignored during
-				// the scan, so check whether it is deleted.
-				fallthrough
-			case !fi.IsIgnored() && !fi.IsDeleted() && !fi.IsUnsupported():
-				// The file is not ignored, deleted or unsupported. Lets check if
-				// it's still here. Simply stat:ing it won't do as there are
-				// tons of corner cases (e.g. parent dir->symlink, missing
-				// permissions)
-				checkStart := time.Now()
-				deleted := osutil.IsDeleted(f.mtimefs, fi.Name)
-				batch.noteFSCheck(fi.Name, time.Since(checkStart))
-				if !deleted {
-					if ignoredParent != "" {
-						// Don't ignore parents of this not ignored item
-						toIgnore = toIgnore[:0]
-						ignoredParent = ""
-					}
-					if changed, err := f.reconcileReceiveOnlyToGlobal(fi, batch); err != nil {
-						return 0, err
-					} else if changed {
+					} else if ok {
 						changes++
 					}
-					continue
-				}
-				nf := fi
-				nf.SetDeleted(f.shortID)
-				nf.LocalFlags = f.localFlags
-				if fi.ShouldConflict() {
-					// We do not want to override the global version with
-					// the deleted file. Setting to an empty version makes
-					// sure the file gets in sync on the following pull.
-					nf.Version = protocol.Vector{}
-				}
-				f.sl.DebugContext(ctx, "Marking file as deleted", slogutil.FilePath(nf.Name))
-				marks++
-				if ok, err := batch.Update(nf); err != nil {
-					return 0, err
-				} else if ok {
-					changes++
-				}
-			case fi.IsDeleted() && fi.IsReceiveOnlyChanged():
-				switch f.Type {
-				case config.FolderTypeReceiveOnly, config.FolderTypeReceiveEncrypted:
-					switch gf, ok, err := f.db.GetGlobalFile(f.folderID, fi.Name); {
-					case err != nil:
-						return 0, err
-					case !ok:
-					case gf.IsReceiveOnlyChanged():
-						f.sl.DebugContext(ctx, "Removing deleted receive-only item that is globally receive-only from db", slogutil.FilePath(fi.Name))
-						batch.Remove(fi.Name)
-						changes++
-					case gf.IsDeleted():
-						// Our item is deleted and the global item is deleted too. We just
-						// pretend it is a normal deleted file (nobody cares about that).
-						f.sl.DebugContext(ctx, "Marking globally deleted item as not locally changed", slogutil.FilePath(fi.Name))
+				case fi.IsDeleted() && fi.IsReceiveOnlyChanged():
+					switch f.Type {
+					case config.FolderTypeReceiveOnly, config.FolderTypeReceiveEncrypted:
+						switch gf, ok, err := f.db.GetGlobalFile(f.folderID, fi.Name); {
+						case err != nil:
+							return 0, err
+						case !ok:
+						case gf.IsReceiveOnlyChanged():
+							f.sl.DebugContext(ctx, "Removing deleted receive-only item that is globally receive-only from db", slogutil.FilePath(fi.Name))
+							batch.Remove(fi.Name)
+							changes++
+						case gf.IsDeleted():
+							// Our item is deleted and the global item is deleted too. We just
+							// pretend it is a normal deleted file (nobody cares about that).
+							f.sl.DebugContext(ctx, "Marking globally deleted item as not locally changed", slogutil.FilePath(fi.Name))
+							fi.LocalFlags &^= protocol.FlagLocalReceiveOnly
+							if ok, err := batch.Update(fi); err != nil {
+								return 0, err
+							} else if ok {
+								changes++
+							}
+						}
+					default:
+						// No need to bump the version for a file that was and is
+						// deleted and just the folder type/local flags changed.
 						fi.LocalFlags &^= protocol.FlagLocalReceiveOnly
+						f.sl.DebugContext(ctx, "Removing receive-only flag on deleted item", slogutil.FilePath(fi.Name))
 						if ok, err := batch.Update(fi); err != nil {
 							return 0, err
 						} else if ok {
 							changes++
 						}
 					}
-				default:
-					// No need to bump the version for a file that was and is
-					// deleted and just the folder type/local flags changed.
-					fi.LocalFlags &^= protocol.FlagLocalReceiveOnly
-					f.sl.DebugContext(ctx, "Removing receive-only flag on deleted item", slogutil.FilePath(fi.Name))
-					if ok, err := batch.Update(fi); err != nil {
-						return 0, err
-					} else if ok {
-						changes++
-					}
 				}
+			}
+			if err := errFn(); err != nil {
+				return changes, err
+			}
+			if !boundary {
+				break
+			}
+
+			// The read is closed. Hand back the scan's I/O token while
+			// servicing a pull, for the same deadlock reason as in the walk
+			// loop above.
+			boundaryStart := time.Now()
+			f.ioLimiter.Give(1)
+			pullRan, pullErr := f.serviceQueuedPull(ctx)
+			rescanRan, rescanErr := f.servicePullRescan(ctx)
+			watchRan, watchErr := f.serviceQueuedWatch(ctx)
+			f.serviceDripFlush()
+			f.serviceMetaFlush()
+			limitErr := f.ioLimiter.TakeWithContext(ctx, 1)
+			boundaryTime := time.Since(boundaryStart)
+			batch.noteServiced(boundaryTime, pullRan)
+			batch.sweepServiced += boundaryTime
+			chunkWall := boundaryStart.Sub(chunkStart)
+			perEntry := time.Duration(0)
+			if entries > 0 {
+				perEntry = (chunkWall - boundaryTime) / time.Duration(entries)
+			}
+			f.sl.DebugContext(ctx, "Sweep chunk", slog.Int("entries", entries), slog.Int("marks", marks), slog.Duration("wall", chunkWall), slog.Duration("boundary", boundaryTime), slog.Duration("perEntry", perEntry), slog.Duration("window", window))
+			entries, marks = 0, 0
+			chunkStart = time.Now()
+			window = nextScanChunkBudget(window, true, pullRan || rescanRan || watchRan)
+			budget.Reset(window)
+			// The serviced pull moved the folder state (sync-preparing
+			// etc.), but this sweep is still running and, unlike the walk
+			// loop, does not set FolderScanning per iteration: restore the
+			// label here or the GUI reports e.g. "Preparing to Sync" for
+			// the rest of the sweep (observed: label stuck for the
+			// remaining 862s of a full sweep while all work was scan work).
+			f.setState(FolderScanning)
+			if pullErr != nil {
+				return changes, pullErr
+			}
+			if rescanErr != nil {
+				return changes, rescanErr
+			}
+			if watchErr != nil {
+				return changes, watchErr
+			}
+			if limitErr != nil {
+				return changes, limitErr
 			}
 		}
 
