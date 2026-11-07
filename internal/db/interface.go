@@ -97,6 +97,13 @@ type DB interface {
 	// entries with sequence above seq (name-only, no fileinfo blobs).
 	LocalNamesSinceSequence(folder string, device protocol.DeviceID, seq int64) ([]string, error)
 	AllLocalFilesWithPrefix(folder string, device protocol.DeviceID, prefix string) (iter.Seq[protocol.FileInfo], func() error)
+	// AllLocalFilesFrom iterates the device's files under prefix ("" for
+	// all) from the cursor on, and pairs each file with the cursor just past
+	// it. A caller that must not keep a read open, because a reader's
+	// snapshot stops every checkpoint at it, stops the iteration and later
+	// resumes with the last cursor it took. Full scans run in name_idx
+	// order, prefixes in name order.
+	AllLocalFilesFrom(folder string, device protocol.DeviceID, prefix string, from LocalFilesCursor) (iter.Seq2[protocol.FileInfo, LocalFilesCursor], func() error)
 	AllLocalFilesWithBlocksHash(folder string, h []byte) (iter.Seq[FileMetadata], func() error)
 	AllNeededGlobalFiles(folder string, device protocol.DeviceID, order config.PullOrder, limit, offset int) (iter.Seq[protocol.FileInfo], func() error)
 
@@ -159,6 +166,14 @@ type BlockMapEntry struct {
 	BlockIndex    int
 	Size          int
 	FileName      string
+}
+
+// LocalFilesCursor is a position in AllLocalFilesFrom's order; the zero
+// value is the start.
+type LocalFilesCursor struct {
+	After   bool   // false: from the start
+	NameIdx int64  // full scans: the last name_idx returned
+	Name    string // prefix scans: the last name returned, as stored
 }
 
 type KeyValue struct {

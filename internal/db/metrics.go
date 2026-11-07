@@ -128,6 +128,23 @@ func (m metricsDB) AllLocalFilesWithPrefix(folder string, device protocol.Device
 	return accountIter(done, it, errFn)
 }
 
+func (m metricsDB) AllLocalFilesFrom(folder string, device protocol.DeviceID, prefix string, from LocalFilesCursor) (iter.Seq2[protocol.FileInfo, LocalFilesCursor], func() error) {
+	done := m.account(folder, "AllLocalFilesFrom")
+	it, errFn := m.DB.AllLocalFilesFrom(folder, device, prefix, from)
+	finish := sync.OnceFunc(done)
+	return func(yield func(protocol.FileInfo, LocalFilesCursor) bool) {
+			defer finish()
+			for v, c := range it {
+				if !yield(v, c) {
+					return
+				}
+			}
+		}, func() error {
+			defer finish()
+			return errFn()
+		}
+}
+
 func (m metricsDB) AllLocalFilesBySequence(folder string, device protocol.DeviceID, startSeq int64, limit int) (iter.Seq[protocol.FileInfo], func() error) {
 	done := m.account(folder, "AllLocalFilesBySequence")
 	it, errFn := m.DB.AllLocalFilesBySequence(folder, device, startSeq, limit)
