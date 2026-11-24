@@ -192,8 +192,19 @@ func (f *folder) handleWatchBatchMidScan(ctx context.Context, b watchaggregator.
 		}
 		cover.integrated.add(b.Paths, b.MaxEventID)
 		metricFolderWatchBatchesIntegrated.WithLabelValues(f.folderID).Inc()
+		if isRootWatchBatch(b.Paths) {
+			f.noteRootWatchBatch(ctx, "between-chunks-integrated")
+		}
 		f.sl.DebugContext(ctx, "Watch batch integrated into the running scan", slog.Int("paths", len(b.Paths)), slog.String("frontier", cover.frontier))
 		return
+	}
+	// This includes a full-folder batch dequeued during a full scan that has
+	// walked anything: it means events were lost, and those behind the
+	// frontier are in no other batch. However many arrive, the pending set
+	// merges them into one follow-up scan. Dropping them left the lost
+	// range unscanned until the next full scan (Mac, 2026-12-22 20:51:38).
+	if isRootWatchBatch(b.Paths) {
+		f.noteRootWatchBatch(ctx, "between-chunks-deferred")
 	}
 	f.sl.DebugContext(ctx, "Watch batch deferred until the running scan returns", slog.Int("paths", len(b.Paths)))
 	f.deferWatchPaths(b.Paths, b.MaxEventID)
@@ -211,6 +222,9 @@ func (f *folder) servicePendingWatch(ctx context.Context) error {
 	}
 	f.watchPending = nil
 	paths := p.set.Paths()
+	if p.set.Root() {
+		f.noteRootWatchBatch(ctx, "pending")
+	}
 	f.sl.DebugContext(ctx, "Scanning deferred watch batches", slog.Int("batches", p.batches), slog.Int("paths", len(paths)))
 	metricFolderWatchPendingScans.WithLabelValues(f.folderID).Inc()
 	f.scanningPending = true

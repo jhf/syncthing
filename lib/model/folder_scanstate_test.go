@@ -12,6 +12,9 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
 	"github.com/syncthing/syncthing/lib/protocol"
 	"github.com/syncthing/syncthing/lib/watchaggregator"
 )
@@ -93,52 +96,98 @@ func TestSweepRestoresScanningStateAfterPull(t *testing.T) {
 	}
 }
 
-// TestServiceQueuedWatchSkipsNestedFullScan pins the guard against nested
-// full-folder scans: while a full-tree scan is running (fullScanActive
-// set), a full-folder watch batch serviced between chunks must be skipped -
-// running it would walk the whole tree a second time inside the first
-// scan's chunk budget (observed doubling full scans to 10-15min during the
-// 2026-10-10 fseventsd drop-flag storm). A targeted batch must still be
-// serviced. Teeth: without the guard the ["."] batch scans and the new
-// file is indexed; with it, only the targeted batch's file is.
-func TestServiceQueuedWatchSkipsNestedFullScan(t *testing.T) {
+// TestRootBatchDuringFullScan pins what happens to a full-folder watch batch
+// dequeued between the chunks of a full scan. It means events were lost, so
+// it is never dropped: before the walk has started the walk covers it, and
+// once a frontier exists a file behind it is only found by a follow-up scan.
+// Mac, 2026-12-22 20:51:38: the batch was skipped, and changes behind the
+// frontier stayed unseen until the next full scan at 00:25. Two batches
+// still give one follow-up scan, and none of them is scanned nested.
+func TestRootBatchDuringFullScan(t *testing.T) {
 	_, f := setupSendReceiveFolder(t)
 	ffs := f.Filesystem()
 	ctx := t.Context()
-
-	// The fixture's folder never served, so watchChan is nil; give it a
-	// buffered stand-in so the batch can be queued deterministically.
 	f.watchChan = make(chan watchaggregator.Batch, 1)
+	must(t, ffs.MkdirAll("a", 0o755))
+	writeFile(t, ffs, "a/behind", []byte("x"))
 
-	must(t, ffs.MkdirAll("skipme", 0o755))
-	writeFile(t, ffs, "skipme/newfile", []byte("x"))
-	must(t, ffs.MkdirAll("target", 0o755))
-	writeFile(t, ffs, "target/newfile", []byte("x"))
+	indexed := func() bool {
+		_, ok, err := f.db.GetDeviceFile(f.ID, protocol.LocalDeviceID, "a/behind")
+		must(t, err)
+		return ok
+	}
+	send := func() {
+		f.watchChan <- watchaggregator.Batch{Paths: []string{"."}}
+		_, err := f.serviceQueuedWatch(ctx)
+		must(t, err)
+	}
+	pendingScans := metricFolderWatchPendingScans.WithLabelValues(f.folderID)
+	scans0 := testutil.ToFloat64(pendingScans)
 
-	f.fullScanActive.Store(true)
-	defer f.fullScanActive.Store(false)
-
-	f.watchChan <- watchaggregator.Batch{Paths: []string{"."}}
-	_, err := f.serviceQueuedWatch(ctx)
-	must(t, err)
-
-	if _, ok, err := f.db.GetDeviceFile(f.ID, protocol.LocalDeviceID, "skipme/newfile"); err != nil {
-		t.Fatal(err)
-	} else if ok {
-		t.Error("full-folder watch batch was serviced during a running full scan")
+	cover, prev := f.beginScanCoverage(nil)
+	cover.walking = true
+	send()
+	if f.watchPending != nil {
+		t.Error("batch deferred although the whole walk is still ahead")
 	}
 
-	f.watchChan <- watchaggregator.Batch{Paths: []string{"target"}}
-	_, err = f.serviceQueuedWatch(ctx)
-	must(t, err)
-	// No scan coverage is installed here, so the targeted batch is deferred
-	// (never scanned nested); the pending scan indexes it.
+	cover.frontier = "m"
+	send()
+	send()
+	if indexed() {
+		t.Error("batch scanned nested inside the running scan")
+	}
+	f.endScanCoverage(cover, prev, nil)
+	if f.watchPending == nil {
+		t.Fatal("batch dropped: nothing scans behind the frontier")
+	}
 	must(t, f.servicePendingWatch(ctx))
+	if !indexed() {
+		t.Error("the follow-up scan did not find the file behind the frontier")
+	}
+	if got := testutil.ToFloat64(pendingScans) - scans0; got != 1 || f.watchPending != nil {
+		t.Errorf("follow-up scans = %v (still pending: %v), want 1", got, f.watchPending != nil)
+	}
+}
 
-	if _, ok, err := f.db.GetDeviceFile(f.ID, protocol.LocalDeviceID, "target/newfile"); err != nil {
-		t.Fatal(err)
-	} else if !ok {
-		t.Error("targeted watch batch dequeued during a running full scan was not scanned by the pending scan")
+// TestServiceQueuedWatchCountsRootBatches pins the consumer-side accounting
+// of full-folder watch batches (2026-11-24 Mac: a root batch dequeued
+// between the chunks of a subtree scan ran a full walk and sweep nested
+// inside it, unlogged, for 2 h 38 min).
+func TestServiceQueuedWatchCountsRootBatches(t *testing.T) {
+	_, f := setupSendReceiveFolder(t)
+	ctx := t.Context()
+	f.watchChan = make(chan watchaggregator.Batch, 1)
+	count := func(where string) float64 {
+		return testutil.ToFloat64(metricFolderRootWatchBatches.WithLabelValues(f.folderID, where))
+	}
+	send := func(path string) {
+		f.watchChan <- watchaggregator.Batch{Paths: []string{path}}
+		_, err := f.serviceQueuedWatch(ctx)
+		must(t, err)
+	}
+	deferred0, integrated0 := count("between-chunks-deferred"), count("between-chunks-integrated")
+
+	send(".")
+	if got := count("between-chunks-deferred") - deferred0; got != 1 {
+		t.Errorf("deferred root batches = %v, want 1", got)
+	}
+	if f.watchPending == nil || !f.watchPending.set.Root() {
+		t.Fatal("root batch not deferred to the pending set")
+	}
+	f.watchPending = nil
+
+	send("target") // not a root batch
+	if got := count("between-chunks-deferred") - deferred0; got != 1 {
+		t.Errorf("deferred root batches after a targeted batch = %v, want still 1", got)
+	}
+
+	cover, prev := f.beginScanCoverage(nil)
+	defer func() { f.scanCover = prev }()
+	cover.walking = true
+	send(".")
+	if got := count("between-chunks-integrated") - integrated0; got != 1 {
+		t.Errorf("integrated root batches = %v, want 1", got)
 	}
 }
 
@@ -227,5 +276,39 @@ func TestWatchBatchIntegratesAheadOfWalkFrontier(t *testing.T) {
 	}
 	if f.watchPending.maxID != base+12 {
 		t.Fatalf("pending watermark = %d, want %d", f.watchPending.maxID, base+12)
+	}
+}
+
+// TestFolderRegistersRootWatchBatchSeriesAtZero pins that a new folder
+// exposes its root-watch-batch series at zero, so their absence from
+// /metrics can no longer be mistaken for "no full-folder batch yet".
+func TestFolderRegistersRootWatchBatchSeriesAtZero(t *testing.T) {
+	_, f := setupSendReceiveFolder(t)
+	mfs, err := prometheus.DefaultGatherer.Gather()
+	must(t, err)
+	found := make(map[string]bool)
+	for _, mf := range mfs {
+		if mf.GetName() != "syncthing_model_folder_root_watch_batches_total" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			var folder, where string
+			for _, lp := range m.GetLabel() {
+				switch lp.GetName() {
+				case "folder":
+					folder = lp.GetValue()
+				case "where":
+					where = lp.GetValue()
+				}
+			}
+			if folder == f.folderID {
+				found[where] = true
+			}
+		}
+	}
+	for _, where := range []string{"serve", "between-chunks-integrated", "between-chunks-deferred", "pending"} {
+		if !found[where] {
+			t.Errorf("root watch batch series where=%q not registered for folder %q", where, f.folderID)
+		}
 	}
 }
