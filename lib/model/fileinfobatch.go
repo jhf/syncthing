@@ -53,6 +53,9 @@ func (b *FileInfoBatch) Full() bool {
 	return len(b.infos) >= MaxBatchSizeFiles || b.nblocks >= MaxBatchSizeBlocks
 }
 
+// Len is the number of files waiting to be flushed.
+func (b *FileInfoBatch) Len() int { return len(b.infos) }
+
 func (b *FileInfoBatch) FlushIfFull() error {
 	if b.error != nil {
 		return b.error
