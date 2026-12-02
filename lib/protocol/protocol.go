@@ -1081,14 +1081,22 @@ type Statistics struct {
 	InBytesTotal  int64     `json:"inBytesTotal"`
 	OutBytesTotal int64     `json:"outBytesTotal"`
 	StartedAt     time.Time `json:"startedAt"`
+	// LastReadAt is the wall-clock time of the last read from the peer,
+	// zero before the first. Not part of the REST output.
+	LastReadAt time.Time `json:"-"`
 }
 
 func (c *rawConnection) Statistics() Statistics {
+	var lastRead time.Time
+	if ns := c.cr.last.Load(); ns != 0 {
+		lastRead = time.Unix(0, ns)
+	}
 	return Statistics{
 		At:            time.Now().Truncate(time.Second),
 		InBytesTotal:  c.cr.Tot(),
 		OutBytesTotal: c.cw.Tot(),
 		StartedAt:     c.startTime,
+		LastReadAt:    lastRead,
 	}
 }
 
