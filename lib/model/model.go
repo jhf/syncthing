@@ -195,6 +195,7 @@ var (
 	ErrFolderNotRunning = errors.New("folder is not running")
 	ErrFolderMissing    = errors.New("no such folder")
 	errNoVersioner      = errors.New("folder has no versioner")
+	errPeerMovedPrimary = errors.New("peer moved its primary to another connection")
 	// errors about why a connection is closed
 	errStopped                            = errors.New("Syncthing is being stopped") //nolint:staticcheck
 	errEncryptionInvConfigLocal           = errors.New("can't encrypt outgoing data because local data is encrypted (folder-type receive-encrypted)")
@@ -1269,6 +1270,7 @@ func (m *model) ClusterConfig(conn protocol.Connection, cm *protocol.ClusterConf
 	// temporary indexes, subscribe the connection.
 
 	l.Debugf("Handling ClusterConfig from %v at %s", deviceID.Short(), conn)
+	m.followPeerPrimary(conn)
 	indexHandlerRegistry := m.ensureIndexHandler(conn)
 
 	deviceCfg, ok := m.cfg.Device(deviceID)
@@ -2403,6 +2405,23 @@ func (m *model) AddConnection(conn protocol.Connection, hello protocol.Hello) {
 
 	m.mut.Lock()
 
+	// A new connection is evidence about the old ones: any connection to
+	// this device that has read nothing for ReceiveTimeout is dead by the
+	// same rule pingReceiver applies, but pingReceiver only checks every
+	// ReceiveTimeout/2 on a monotonic clock that stops while the machine
+	// sleeps (mach_absolute_time on macOS), so after a wake a dead
+	// connection survives up to 150 s. In that window the two sides pick
+	// different primaries and each index update arriving on a connection
+	// the receiver does not consider primary closes it ("folder is not
+	// running"): three such storms on 2026-11-30/12-01, 15-63 s each, all
+	// right after a Mac wake. The stale connections leave deviceConnIDs
+	// now, so promotion cannot pick them; Close and the model.Closed it
+	// triggers finish the rest.
+	stale := m.staleConnsRLocked(deviceID, time.Now())
+	for _, s := range stale {
+		m.deviceConnIDs[deviceID] = without(m.deviceConnIDs[deviceID], s.ConnectionID())
+	}
+
 	m.connections[connID] = conn
 	m.closed[connID] = closed
 	m.helloMessages[deviceID] = hello
@@ -2434,6 +2453,12 @@ func (m *model) AddConnection(conn protocol.Connection, hello protocol.Hello) {
 
 	m.mut.Unlock()
 
+	for _, s := range stale {
+		heard, _ := connLastHeard(s)
+		slog.Info("Closing stale device connection on new connection", deviceID.LogAttr(), slog.Any("connection", s), slog.Duration("idle", time.Since(heard).Truncate(time.Second)))
+		go s.Close(protocol.ErrTimeout)
+	}
+
 	if (deviceCfg.Name == "" || m.cfg.Options().OverwriteRemoteDevNames) && hello.DeviceName != "" {
 		m.cfg.Modify(func(cfg *config.Configuration) {
 			for i := range cfg.Devices {
@@ -2448,6 +2473,142 @@ func (m *model) AddConnection(conn protocol.Connection, hello protocol.Hello) {
 	}
 
 	m.deviceWasSeen(deviceID)
+	m.scheduleConnectionPromotion()
+}
+
+// staleConnsRLocked returns the device's connections that have read nothing
+// for longer than protocol.ReceiveTimeout at now: the rule pingReceiver
+// closes on, evaluated on the wall clock. A connection with no known read
+// or establish time is never stale.
+func (m *model) staleConnsRLocked(deviceID protocol.DeviceID, now time.Time) []protocol.Connection {
+	var stale []protocol.Connection
+	for _, id := range m.deviceConnIDs[deviceID] {
+		c, ok := m.connections[id]
+		if !ok {
+			continue
+		}
+		if heard, ok := connLastHeard(c); ok && now.Sub(heard) > protocol.ReceiveTimeout {
+			stale = append(stale, c)
+		}
+	}
+	return stale
+}
+
+// connLastHeard is when the connection last read from the peer, or when it
+// was established if it has read nothing yet; ok is false if neither is
+// known.
+func connLastHeard(c protocol.Connection) (time.Time, bool) {
+	if t := c.Statistics().LastReadAt; !t.IsZero() {
+		return t, true
+	}
+	if t := c.EstablishedAt(); !t.IsZero() {
+		return t, true
+	}
+	return time.Time{}, false
+}
+
+// primaryAdoption decides what a primary ClusterConfig arriving on
+// connection incoming means, given our primary connection and the
+// connection our index handler is on (where the peer's previous primary
+// ClusterConfig arrived; "" if none). Both sides pick their primary
+// independently (the first connection in their list) and each sends index
+// data where the other's ClusterConfig arrived, so a disagreement makes
+// every index message land on a connection the receiver does not treat as
+// primary, and the receiver closes it ("folder is not running").
+//
+//   - The peer had agreed on our primary and now announces another: it has
+//     given ours up (a peer only re-promotes when its primary left its
+//     list), typically because the connection died on its side while ours
+//     is half-open. Adopt the new one and close the abandoned one; waiting
+//     for our read timeout stalled index exchange for 2 min 53 s on
+//     2026-12-17.
+//   - Otherwise the sides disagree (2026-12-17 11:52-11:54 UTC: each new
+//     Mac connection became the Mac's primary while yarlung kept an older
+//     one; 13 connection losses, 5 by "folder is not running"). The lower
+//     device ID's choice wins, so exactly one side moves and the exchange
+//     converges instead of ping-ponging. The lower side re-announces its
+//     primary (resend): the higher side only re-evaluates when a primary
+//     ClusterConfig arrives, and the lower side had sent its own long ago.
+//   - Unless the lower side's primary is quiet (primaryQuiet: nothing read
+//     for two ping intervals, so at least one peer ping is missing): then
+//     it yields too. The incoming connection just delivered a ClusterConfig
+//     and is alive; re-announcing on a quiet one sent the announcement into
+//     a dead connection on 2026-12-21 16:44:54 (quiet 4 min 19 s, read
+//     timeout 41 s later). Only the lower side ever keeps its choice, so
+//     yielding cannot ping-pong.
+func primaryAdoption(us, peer protocol.DeviceID, primary, handler, incoming string, primaryQuiet bool) (adopt, closeOld, resend bool) {
+	if primary == "" || incoming == primary {
+		return false, false, false
+	}
+	if handler == primary {
+		return true, true, false
+	}
+	if peer.Compare(us) < 0 || primaryQuiet {
+		return true, false, false
+	}
+	return false, false, true
+}
+
+// primaryQuietAfter is how long a primary may go without reading before
+// the convergence rule stops defending it: the peer sends a message at
+// least every PingSendInterval, so this allows one missed ping.
+const primaryQuietAfter = 2 * protocol.PingSendInterval
+
+// followPeerPrimary applies primaryAdoption to a primary ClusterConfig
+// received on conn: an adopted connection moves to the front of the
+// device's list, and the promotion that follows sends our ClusterConfig on
+// it, so both sides index over the same connection.
+func (m *model) followPeerPrimary(conn protocol.Connection) {
+	deviceID, connID := conn.DeviceID(), conn.ConnectionID()
+
+	m.mut.Lock()
+	ids := m.deviceConnIDs[deviceID]
+	var primary, handler string
+	if len(ids) > 0 {
+		primary = ids[0]
+	}
+	if h, ok := m.indexHandlers.Get(deviceID); ok {
+		handler = h.conn.ConnectionID()
+	}
+	var quiet time.Duration
+	primaryConn, hasPrimary := m.connections[primary]
+	if hasPrimary {
+		if heard, ok := connLastHeard(primaryConn); ok {
+			quiet = time.Since(heard)
+		}
+	}
+	adopt, closeOld, resend := primaryAdoption(m.id, deviceID, primary, handler, connID, quiet > primaryQuietAfter)
+	if resend {
+		// Forget the promotion so promoteConnections sends our primary
+		// ClusterConfig on ids[0] again.
+		delete(m.promotedConnID, deviceID)
+		m.mut.Unlock()
+		slog.Info("Primary connection disagreement; re-announcing ours (lower device ID wins)", deviceID.LogAttr(), slog.Any("peerPrimary", conn))
+		m.scheduleConnectionPromotion()
+		return
+	}
+	if !adopt || !slices.Contains(ids, connID) {
+		m.mut.Unlock()
+		return
+	}
+	reordered := append([]string{connID}, without(ids, connID)...)
+	var abandoned protocol.Connection
+	if closeOld {
+		abandoned = primaryConn
+		reordered = without(reordered, primary)
+	}
+	m.deviceConnIDs[deviceID] = reordered
+	m.mut.Unlock()
+
+	if abandoned != nil {
+		heard, _ := connLastHeard(abandoned)
+		slog.Info("Peer moved its primary connection; closing the one it abandoned", deviceID.LogAttr(), slog.Any("connection", abandoned), slog.Any("adopted", conn), slog.Duration("idle", time.Since(heard).Truncate(time.Second)))
+		go abandoned.Close(errPeerMovedPrimary)
+	} else if deviceID.Compare(m.id) > 0 {
+		slog.Info("Primary connection disagreement; adopting the peer's choice because ours is quiet", deviceID.LogAttr(), slog.Any("adopted", conn), slog.Any("quiet", primaryConn), slog.Duration("idle", quiet.Truncate(time.Second)))
+	} else {
+		slog.Info("Primary connection disagreement; adopting the peer's choice (lower device ID wins)", deviceID.LogAttr(), slog.Any("adopted", conn))
+	}
 	m.scheduleConnectionPromotion()
 }
 
