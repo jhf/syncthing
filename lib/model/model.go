@@ -2403,6 +2403,23 @@ func (m *model) AddConnection(conn protocol.Connection, hello protocol.Hello) {
 
 	m.mut.Lock()
 
+	// A new connection is evidence about the old ones: any connection to
+	// this device that has read nothing for ReceiveTimeout is dead by the
+	// same rule pingReceiver applies, but pingReceiver only checks every
+	// ReceiveTimeout/2 on a monotonic clock that stops while the machine
+	// sleeps (mach_absolute_time on macOS), so after a wake a dead
+	// connection survives up to 150 s. In that window the two sides pick
+	// different primaries and each index update arriving on a connection
+	// the receiver does not consider primary closes it ("folder is not
+	// running"): three such storms on 2026-11-30/12-01, 15-63 s each, all
+	// right after a Mac wake. The stale connections leave deviceConnIDs
+	// now, so promotion cannot pick them; Close and the model.Closed it
+	// triggers finish the rest.
+	stale := m.staleConnsRLocked(deviceID, time.Now())
+	for _, s := range stale {
+		m.deviceConnIDs[deviceID] = without(m.deviceConnIDs[deviceID], s.ConnectionID())
+	}
+
 	m.connections[connID] = conn
 	m.closed[connID] = closed
 	m.helloMessages[deviceID] = hello
@@ -2434,6 +2451,12 @@ func (m *model) AddConnection(conn protocol.Connection, hello protocol.Hello) {
 
 	m.mut.Unlock()
 
+	for _, s := range stale {
+		heard, _ := connLastHeard(s)
+		slog.Info("Closing stale device connection on new connection", deviceID.LogAttr(), slog.Any("connection", s), slog.Duration("idle", time.Since(heard).Truncate(time.Second)))
+		go s.Close(protocol.ErrTimeout)
+	}
+
 	if (deviceCfg.Name == "" || m.cfg.Options().OverwriteRemoteDevNames) && hello.DeviceName != "" {
 		m.cfg.Modify(func(cfg *config.Configuration) {
 			for i := range cfg.Devices {
@@ -2449,6 +2472,37 @@ func (m *model) AddConnection(conn protocol.Connection, hello protocol.Hello) {
 
 	m.deviceWasSeen(deviceID)
 	m.scheduleConnectionPromotion()
+}
+
+// staleConnsRLocked returns the device's connections that have read nothing
+// for longer than protocol.ReceiveTimeout at now: the rule pingReceiver
+// closes on, evaluated on the wall clock. A connection with no known read
+// or establish time is never stale.
+func (m *model) staleConnsRLocked(deviceID protocol.DeviceID, now time.Time) []protocol.Connection {
+	var stale []protocol.Connection
+	for _, id := range m.deviceConnIDs[deviceID] {
+		c, ok := m.connections[id]
+		if !ok {
+			continue
+		}
+		if heard, ok := connLastHeard(c); ok && now.Sub(heard) > protocol.ReceiveTimeout {
+			stale = append(stale, c)
+		}
+	}
+	return stale
+}
+
+// connLastHeard is when the connection last read from the peer, or when it
+// was established if it has read nothing yet; ok is false if neither is
+// known.
+func connLastHeard(c protocol.Connection) (time.Time, bool) {
+	if t := c.Statistics().LastReadAt; !t.IsZero() {
+		return t, true
+	}
+	if t := c.EstablishedAt(); !t.IsZero() {
+		return t, true
+	}
+	return time.Time{}, false
 }
 
 func (m *model) scheduleConnectionPromotion() {
