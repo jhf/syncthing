@@ -15,6 +15,12 @@ const (
 	ErrorCodeGeneric     = bep.ErrorCode_ERROR_CODE_GENERIC
 	ErrorCodeNoSuchFile  = bep.ErrorCode_ERROR_CODE_NO_SUCH_FILE
 	ErrorCodeInvalidFile = bep.ErrorCode_ERROR_CODE_INVALID_FILE
+
+	// ErrorCodeDeferred is a fork extension (not in bep.proto): the peer
+	// will serve the block later and asks us not to retry until it says so
+	// (its next ClusterConfig). The reason travels in the response data.
+	// An unmodified peer reads the unknown value as ErrorCodeGeneric.
+	ErrorCodeDeferred ErrorCode = 4
 )
 
 type Request struct {
