@@ -34,6 +34,7 @@ import (
 	"github.com/syncthing/syncthing/lib/events"
 	"github.com/syncthing/syncthing/lib/locations"
 	"github.com/syncthing/syncthing/lib/model"
+	"github.com/syncthing/syncthing/lib/netcost"
 	"github.com/syncthing/syncthing/lib/osutil"
 	"github.com/syncthing/syncthing/lib/protocol"
 	"github.com/syncthing/syncthing/lib/svcutil"
@@ -265,6 +266,9 @@ func (a *App) startup() error {
 	}
 
 	keyGen := protocol.NewKeyGenerator()
+	// Feed the network-cost monitor before the model subscribes to it, so
+	// a process started on a costly network defers from the first request.
+	netcost.Start()
 	m := model.NewModel(a.cfg, a.myID, a.sdb, protectedFiles, a.evLogger, keyGen)
 	a.Internals = newInternals(m)
 

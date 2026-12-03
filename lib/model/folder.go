@@ -744,7 +744,14 @@ func (f *folder) pull(ctx context.Context) (success bool, err error) {
 			}
 		}
 	}
-	f.sl.InfoContext(ctx, "Folder failed to sync, will be retried", slog.String("wait", stringutil.NiceDurationString(delay)))
+	if held, pure := f.lowDataPureHold(); err == nil && pure {
+		// Nothing failed: the files wait for a source on a cheap network,
+		// and a resuming source schedules the pull. The timer is a safety
+		// net only.
+		f.sl.InfoContext(ctx, "Folder waits for a cheap network to pull", slog.Int64("files", held), slog.String("recheck", stringutil.NiceDurationString(delay)))
+	} else {
+		f.sl.InfoContext(ctx, "Folder failed to sync, will be retried", slog.String("wait", stringutil.NiceDurationString(delay)))
+	}
 	f.pullFailTimer.Reset(delay)
 
 	return false, err
@@ -924,6 +931,9 @@ func (f *folder) serviceRetryPull(ctx context.Context) error {
 	if err == nil {
 		if retry, ok := f.puller.(interface{ RetryStatus() pullRetryStatus }); ok {
 			pureDeferral = retry.RetryStatus().pureDeferral()
+		}
+		if _, pure := f.lowDataPureHold(); pure {
+			pureDeferral = true
 		}
 	}
 	if (err != nil || !success) && !pureDeferral && f.pullPause < 60*f.pullBasePause() {
