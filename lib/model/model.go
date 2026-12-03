@@ -39,6 +39,7 @@ import (
 	"github.com/syncthing/syncthing/lib/events"
 	"github.com/syncthing/syncthing/lib/fs"
 	"github.com/syncthing/syncthing/lib/ignore"
+	"github.com/syncthing/syncthing/lib/netcost"
 	"github.com/syncthing/syncthing/lib/osutil"
 	"github.com/syncthing/syncthing/lib/protocol"
 	"github.com/syncthing/syncthing/lib/rand"
@@ -180,6 +181,10 @@ type model struct {
 
 	// for testing only
 	foldersRunning atomic.Int32
+
+	// low-data deferral (see lowdata.go)
+	netCost *netcost.Monitor
+	lowData *lowData
 }
 
 var _ config.Verifier = &model{}
@@ -254,6 +259,9 @@ func NewModel(cfg config.Wrapper, id protocol.DeviceID, sdb db.DB, protectedFile
 		deviceDownloads:                make(map[protocol.DeviceID]*deviceDownloadState),
 		remoteFolderStates:             make(map[protocol.DeviceID]map[string]remoteFolderState),
 		indexHandlers:                  newServiceMap[protocol.DeviceID, *indexHandlerRegistry](evLogger),
+
+		netCost: netcost.Default,
+		lowData: newLowData(),
 	}
 	for devID, cfg := range cfg.Devices() {
 		m.deviceStatRefs[devID] = stats.NewDeviceStatisticsReference(db.NewTyped(sdb, "devicestats/"+devID.String()))
@@ -269,6 +277,7 @@ func NewModel(cfg config.Wrapper, id protocol.DeviceID, sdb db.DB, protectedFile
 
 func (m *model) serve(ctx context.Context) error {
 	defer m.closeAllConnectionsAndWait()
+	defer m.netCost.Subscribe(m.netCostChanged)()
 
 	cfg := m.cfg.Subscribe(m)
 	defer m.cfg.Unsubscribe(m)
@@ -1262,6 +1271,9 @@ func (m *model) ClusterConfig(conn protocol.Connection, cm *protocol.ClusterConf
 		l.Debugf("Skipping secondary ClusterConfig from %v at %s", deviceID.Short(), conn)
 		return nil
 	}
+	// A peer that deferred our block requests announces with a
+	// ClusterConfig that it serves again.
+	m.lowDataPeerAnnounced(deviceID)
 
 	// Check the peer device's announced folders against our own. Emits events
 	// for folders that we don't expect (unknown or not shared).
@@ -2069,6 +2081,10 @@ func (m *model) Request(conn protocol.Connection, req *protocol.Request) (out pr
 	if folderIgnores.Match(req.Name).IsIgnored() {
 		l.Debugf("%v REQ(in) for ignored file: %s: %q / %q o=%d s=%d", m, deviceID.Short(), req.Folder, req.Name, req.Offset, req.Size)
 		return nil, protocol.ErrInvalid
+	}
+
+	if err := m.lowDataServe(conn); err != nil {
+		return nil, err
 	}
 
 	// Restrict parallel requests by connection/device
