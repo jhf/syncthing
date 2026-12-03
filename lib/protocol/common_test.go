@@ -20,6 +20,7 @@ type TestModel struct {
 	fromTemporary bool
 	indexFn       func(string, []FileInfo)
 	ccFn          func(*ClusterConfig)
+	requestErr    error // when set, Request returns it instead of data
 	closedCh      chan struct{}
 	closedErr     error
 }
@@ -48,6 +49,9 @@ func (t *TestModel) Request(_ Connection, req *Request) (RequestResponse, error)
 	t.size = int32(req.Size)
 	t.hash = req.Hash
 	t.fromTemporary = req.FromTemporary
+	if t.requestErr != nil {
+		return nil, t.requestErr
+	}
 	buf := make([]byte, len(t.data))
 	copy(buf, t.data)
 	return &fakeRequestResponse{buf}, nil
