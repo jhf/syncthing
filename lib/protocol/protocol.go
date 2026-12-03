@@ -705,6 +705,7 @@ func (c *rawConnection) handleRequest(req *Request) {
 		resp := &Response{
 			ID:   req.ID,
 			Code: errorToCode(err),
+			Data: deferredReason(err),
 		}
 		c.send(context.Background(), resp.toWire(), nil)
 		return
@@ -724,7 +725,12 @@ func (c *rawConnection) handleResponse(resp *Response) {
 	c.awaitingMut.Lock()
 	if rc := c.awaiting[resp.ID]; rc != nil {
 		delete(c.awaiting, resp.ID)
-		rc <- asyncResult{resp.Data, codeToError(resp.Code)}
+		err := responseError(resp.Code, resp.Data)
+		data := resp.Data
+		if err != nil {
+			data = nil
+		}
+		rc <- asyncResult{data, err}
 		close(rc)
 	}
 	c.awaitingMut.Unlock()
