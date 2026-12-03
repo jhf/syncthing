@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -141,6 +142,8 @@ type sendReceiveFolder struct {
 	installCost       installSyncCosts          // measured barrier vs per-item sync costs
 	retry             *pullRetryTracker
 	pullDBRetryPolicy *pullDBRetryPolicy // nil selects production clock/backoff
+	lowDataHeld       atomic.Int64       // files held this pull for a cheap network (see lowdata.go)
+	lowDataPure       atomic.Bool        // the last pull left only held files
 }
 
 func newSendReceiveFolder(model *model, ignores *ignore.Matcher, cfg config.FolderConfiguration, ver versioner.Versioner, evLogger events.Logger, ioLimiter *semaphore.Semaphore) service {
@@ -200,6 +203,7 @@ func (f *sendReceiveFolder) pull(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	f.retry.begin()
+	f.lowDataHeld.Store(0)
 	f.sl.DebugContext(ctx, "Pulling")
 
 	scanChan, finishRescans := f.pullRescanCollector()
@@ -297,8 +301,12 @@ func (f *sendReceiveFolder) pull(ctx context.Context) (bool, error) {
 	}
 
 	// We're done if we didn't change anything and didn't fail to change
-	// anything
-	return changed == 0 && pullErrNum == 0 && status.deferredNeeded == 0, nil
+	// anything. Files held for a cheap network are neither: the pull is not
+	// done, but when nothing else is left it is a wait, not a failure
+	// (lowDataPureHold), and the folder does not back off.
+	held := f.lowDataHeld.Load()
+	f.lowDataPure.Store(held > 0 && changed == 0 && pullErrNum == 0 && status.deferredNeeded == 0)
+	return changed == 0 && pullErrNum == 0 && status.deferredNeeded == 0 && held == 0, nil
 }
 
 // pullerIteration runs a single puller iteration for the given folder and
@@ -2192,7 +2200,7 @@ func (f *sendReceiveFolder) pullBlock(ctx context.Context, state pullBlockState,
 	}
 
 	var lastError error
-	candidates := f.model.blockAvailability(f.FolderConfiguration, state.file, state.block)
+	candidates, lowDataHeld := f.model.lowDataSources(f.model.blockAvailability(f.FolderConfiguration, state.file, state.block))
 loop:
 	for {
 		select {
@@ -2207,9 +2215,14 @@ loop:
 		// file).
 		found := activity.leastBusy(candidates)
 		if found == -1 {
-			if lastError != nil {
+			switch {
+			case lowDataHeld && (lastError == nil || errors.Is(lastError, protocol.ErrDeferred)):
+				// The only sources wait for a cheap network: hold the
+				// file, not a failure (see lowdata.go).
+				state.fail(churnAt("block_request", errLowDataHeld))
+			case lastError != nil:
 				state.fail(churnAt("block_request", fmt.Errorf("pull: %w", lastError)))
-			} else {
+			default:
 				state.fail(churnAt("block_request", fmt.Errorf("pull: %w", errNoDevice)))
 			}
 			break
@@ -2225,8 +2238,14 @@ loop:
 		var buf []byte
 		blockNo := int(state.block.Offset / int64(state.file.BlockSize()))
 		f.churn.count(state.file.Name, "block_requests", 1)
+		gen := f.model.lowData.peerGen(selected.ID)
 		buf, lastError = f.model.RequestGlobal(ctx, selected.ID, f.folderID, state.file.Name, blockNo, state.block.Offset, state.block.Size, state.block.Hash, selected.FromTemporary)
 		activity.done(selected)
+		if errors.Is(lastError, protocol.ErrDeferred) {
+			f.model.lowDataDeferredReply(selected.ID, gen, lastError)
+			lowDataHeld = true
+			continue
+		}
 		if lastError != nil {
 			f.churn.observe(churnSample{Path: state.file.Name, Event: "block_request", Class: churnClass(lastError), Stage: "block_request", Captured: churnToken(state.file), Peer: selected.ID.String(), Offset: state.block.Offset, Size: int(state.block.Size), Hash: churnHash(state.block.Hash), Temporary: selected.FromTemporary}, "block_failures")
 			f.sl.DebugContext(ctx, "Block request returned error", slogutil.FilePath(state.file.Name), "offset", state.block.Offset, "size", state.block.Size, "device", selected.ID.Short(), slogutil.Error(lastError))
@@ -2489,6 +2508,14 @@ func (f *sendReceiveFolder) newPullError(path string, err error, captured ...pro
 		if len(captured) > 0 {
 			f.churn.count(path, "cancelled", 1)
 		}
+		return
+	}
+	if errors.Is(err, errLowDataHeld) {
+		// Waiting for a source on a cheap network: not a failure, no
+		// failed item, no retry cooldown. The pull is retried when a
+		// source resumes (lowDataPeerAnnounced, applyNetCost).
+		f.lowDataHeld.Add(1)
+		f.churn.count(path, "lowdata.held", 1)
 		return
 	}
 
