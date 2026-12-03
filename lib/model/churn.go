@@ -62,6 +62,7 @@ var churnKeys = [...]string{
 	"db_update.lock_retry_exhausted",
 	"db_update.lock_wait_warning",
 	"delete_dir.waiting_for_contents",
+	"lowdata.held",
 	"trigger.index", "trigger.scan", "trigger.retry", "trigger.initial", "trigger.other", "trigger.mixed", "trigger.unknown",
 }
 
