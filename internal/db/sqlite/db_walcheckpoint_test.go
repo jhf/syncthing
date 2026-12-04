@@ -41,7 +41,10 @@ func TestWalAutocheckpointApplied(t *testing.T) {
 	if err := db.sql.QueryRow("PRAGMA wal_autocheckpoint").Scan(&pages); err != nil {
 		t.Fatal(err)
 	}
-	if want := defaultWalAutocheckpointMiB * pagesPerMiBAt4KiB; pages != want {
-		t.Errorf("PRAGMA wal_autocheckpoint = %d, want %d", pages, want)
+	if pages != 0 {
+		t.Errorf("PRAGMA wal_autocheckpoint = %d, want 0 (the checkpointer applies the threshold)", pages)
+	}
+	if got, want := db.checkpointer.threshold, uint32(defaultWalAutocheckpointMiB*pagesPerMiBAt4KiB); got != want {
+		t.Errorf("checkpointer threshold = %d pages, want %d", got, want)
 	}
 }
