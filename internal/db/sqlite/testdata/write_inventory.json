@@ -24,8 +24,8 @@
     "reason": "Pull DB-wait heartbeat: read-only scalar PRAGMA data_version on a dedicated observer connection, autocommit, no write and no transaction held across waits. No updateLock needed."
   },
   "basedb.go:*baseDB.Close": {
-    "sha256": "965f2e7b890e4773fc0bcb53100673fbc2cfb041759f1b8c26d70af78916b560",
-    "reason": "Acquires baseDB updateLock while closing cached SQL statements and the pool. Folder lifecycle drains mtime and need builders first; no new published writer is permitted during shutdown. Close observability (db_close_obs.go) reads the -shm header before the lock (no SQL) and times each step; lock order and scope unchanged."
+    "sha256": "73be8a565a5c0712c215df378f1b2d7f00059199070636d5e00aaab4ce11ddb6",
+    "reason": "Stops the checkpointer first (cancels its context, which interrupts a running PASSIVE, and waits for the goroutine; no lock held). Then acquires baseDB updateLock while closing cached SQL statements and the pool. Folder lifecycle drains mtime and need builders first; no new published writer is permitted during shutdown. Close observability (db_close_obs.go) reads the -shm header before the lock (no SQL) and times each step; lock order and scope unchanged."
   },
   "basedb.go:*baseDB.expandTemplateVars": {
     "sha256": "6a3ce7b099af5af18cb1abc2d39b775893da5b2c2ac538de6d0b2c8c23287b1c",
@@ -52,8 +52,8 @@
     "reason": "Called only by openBase during exclusive post-migration initialization, before publication."
   },
   "basedb.go:.openBase": {
-    "sha256": "352f6df122a41dc8ed84a7ef4b93a017f0133eafb26e936e264a3ffac31b1e8c",
-    "reason": "Exclusive initialization/migration before returning or publishing this baseDB. Also owns post-migration vacuumAndOptimize, runScripts and the offline analyzeOffline call, all before publication. The baseDB literal names its writeLock (db_writelock.go) after the file; no SQL."
+    "sha256": "179f94cd1e1bd9be278d4cde6880b0925a20c1ede0b537b260829c7701a58f16",
+    "reason": "Exclusive initialization/migration before returning or publishing this baseDB. Also owns post-migration vacuumAndOptimize, runScripts and the offline analyzeOffline call, all before publication. The baseDB literal names its writeLock (db_writelock.go) after the file; no SQL. Sets the checkpointer threshold and the writeLock release hook (requestCheckpoint, non-blocking, runs after the mutex is released)."
   },
   "basedb.go:failedStmt.Exec": {
     "sha256": "e9b3ea97a02f87c9f593eaa113d9431a0c8cd60b544b9ec5d7beebc02081652e",
@@ -100,8 +100,8 @@
     "reason": "Offline migration opener, not a published live DB. Exclusive single-connection migration configuration."
   },
   "db_open_cgo.go:.init": {
-    "sha256": "33195b32404bceb413fdfcfbca3b8cee05b4fbc3cede79d57968ed1a64897c63",
-    "reason": "Driver connection hook changes only connection-local wal_autocheckpoint. Not a file-writing statement or transaction."
+    "sha256": "bc22988e041b6819963967c35547338230c628817c2a0643ecdd96d1c5898b47",
+    "reason": "Driver connection hook sets connection-local wal_autocheckpoint(0): no checkpoint inside any COMMIT (db_checkpointer.go applies the threshold). Not a file-writing statement or transaction."
   },
   "db_prepared.go:*txPreparedStmts.Commit": {
     "sha256": "1cb26c3153f85678d7ea0d2091d83c4d5ba2dd71f10bf43a6e2beaaff0b0e53a",
@@ -156,8 +156,8 @@
     "reason": "Caller holds folder updateLock. One immediate transaction, deferred rollback, commit before return; the deletes recheck NOT EXISTS files under the lock. Phase marks (updateLock.Mark) only label the hold for the contended-hold log line."
   },
   "db_service.go:.tidy": {
-    "sha256": "0b8546d976f5d2b2286323391a6a8dbd85debf54793c87b0b507a3eb139e4a4d",
-    "reason": "Each main/folder maintenance statement separately acquires that baseDB updateLock, drains/closes rows before unlock. No ANALYZE (moved offline, db_analyze.go); PRAGMA optimize via tidyBudgetedStep under updateLock with a hard budget; chunked vacuum and PASSIVE checkpoint."
+    "sha256": "867702b26936d54ec92a88c6453dcea1dcb335846bd14aaadc7964c51b676b01",
+    "reason": "Each main/folder maintenance statement separately acquires that baseDB updateLock, drains/closes rows before unlock. No ANALYZE (moved offline, db_analyze.go); PRAGMA optimize via tidyBudgetedStep under updateLock with a hard budget; chunked vacuum. The WAL checkpoint is not a locked step: tidy requests it from the checkpointer (db_checkpointer.go), which runs PASSIVE without updateLock."
   },
   "db_stats.go:*baseDB.tableStats": {
     "sha256": "753ca493881863c484b24c937892f52d38b07e29beae701ad945d4ea40260132",
@@ -372,8 +372,8 @@
     "reason": "Acquires folder updateLock before immediate transaction and all block-index population writes through commit."
   },
   "folderdb_update.go:*folderDB.Update": {
-    "sha256": "21019643a40360a4a079a8a73aedfbd386f4d657ad47c624099f4a53ca17aa0d",
-    "reason": "Acquires folder updateLock before device UPSERT. Ordinary transactions remain NORMAL. Durable pull transactions reserve a physical connection through pullCommitConnectionLocked and hold the same lock through FULL commit, deferred rollback, settings restoration/discard and periodicCheckpointLocked. All SQL helpers inherit this guard. Phase marks (updateLock.Mark) only label the hold for the contended-hold log line."
+    "sha256": "cfe2be4a391de926fc39eaad8af27255defc75f4a65c616b2915c1bc2bb47900",
+    "reason": "Acquires folder updateLock before device UPSERT. Ordinary transactions remain NORMAL. Durable pull transactions reserve a physical connection through pullCommitConnectionLocked and hold the same lock through FULL commit, deferred rollback, settings restoration/discard and periodicCheckpointLocked (point counting and a non-blocking checkpoint request; the checkpoint itself runs unlocked in db_checkpointer.go). All SQL helpers inherit this guard. Phase marks (updateLock.Mark) only label the hold for the contended-hold log line."
   },
   "folderdb_update.go:*folderDB.blockIndexEmpty": {
     "sha256": "efb09f4e7a7577f0b543a4456b79467e3b2ad9748d6f46b8a0369a7174f73646",
@@ -384,8 +384,8 @@
     "reason": "Transaction helper inherits folder updateLock from Update/drop/population/GC or the final/range need build. It opens no independent transaction. All helper callers fingerprinted."
   },
   "folderdb_update.go:*folderDB.periodicCheckpointLocked": {
-    "sha256": "a9e4aea40ab2fe4c5b1f49ad51193685d61fd438b3ee816c14dcbb70db886f76",
-    "reason": "Caller Update holds folder updateLock through connection-local journal limit and PASSIVE checkpoint. Every caller pinned. An incomplete checkpoint may call maybeStartWALBackstop, which only stats the WAL file and starts a goroutine; it takes no lock and runs no SQL in this goroutine."
+    "sha256": "08211d91e7b29ac0deb2c21059f09ab1e250ea381829af73a87d10f72dc39d03",
+    "reason": "Caller Update holds folder updateLock while this counts update points. When due it only requests a checkpoint (requestCheckpoint: atomic store, non-blocking channel send, may start the checkpointer goroutine); no SQL here. The PASSIVE runs in db_checkpointer.go without updateLock."
   },
   "folderdb_update.go:*folderDB.recalcGlobalForFile": {
     "sha256": "a6b483294a20ce147bf0303cdbc6b791a1fc93eebea5107ef7086c76452dbd9b",
@@ -418,5 +418,17 @@
   "db_walbackstop.go:*baseDB.tryTruncateCheckpoint": {
     "sha256": "4e3f659df0c69a029cd361815e3e648c21be0190c31f3edd3c46d631d861628a",
     "reason": "WAL backstop, own goroutine and connection. Step 1: PASSIVE checkpoint without updateLock, the same unlocked-maintenance class as the periodic PASSIVE in tidy (copies frames, never waits). Step 2 only if step 1 reached the WAL end: takes baseDB updateLock, sets busy_timeout 200 ms on its own connection, runs wal_checkpoint(TRUNCATE) (at most the frames written since step 1), restores busy_timeout, releases. A reader in the way yields SQLITE_BUSY after 200 ms, reported as busy and retried later; no in-process writer can be blocked longer than that."
+  },
+  "db_checkpointer.go:*baseDB.checkpointCycle": {
+    "sha256": "1984464636286059d6adccd6f71fa2c862cb157229db6cb2312b18b8cf194557",
+    "reason": "Checkpointer goroutine only, own pool connection, deliberately without updateLock: connection-local journal_size_limit and lock-free PASSIVE passes (via passive), each timed. The one locked step is delegated to checkpointLocked, and only directly after a lock-free pass that finished within the learned lock bound (at most gcLiveHoldTarget), so the locked pass's cost is measured under the disk's current load; checkpointLocked gives the lock back unused when waiting for it took longer than that bound. A pass that copied nothing with frames left (a reader pins the WAL; the -shm header read before and after the pass, no SQL) ends the cycle without the locked step; while the pin lasts, the next cycle waits as long as the pin has lasted. PASSIVE cannot block or SQLITE_BUSY an in-process writer (Mac 2026-12-04: 100,446-frame PASSIVE beside a busy_timeout=0 writer, 32,822 commits, 0 errors, worst 20.7 ms). Re-reviewed 2026-12-08 for the pinned and lock-late exits."
+  },
+  "db_checkpointer.go:*baseDB.checkpointLocked": {
+    "sha256": "01110928bc54fe38be7d6f293a1bc90bf00befad5120ed4d3e69395163543ccc",
+    "reason": "Takes baseDB updateLock for exactly one PASSIVE (via passive), then releases. If acquiring the lock took longer than the bound passed in, it releases at once without any SQL (the quick pass before no longer measures the disk; yarlung 2026-12-06 21:39:04 waited 1m32.1 s, then held 1.82 s). The caller runs it only right after a lock-free pass that took at most the lock bound (gcLiveHoldTarget, shrunk in proportion after an overshoot): the locked pass copies only what arrived during that pass. Holding the lock is the point: no writer can append, so the checkpoint ends at the WAL end and the next write rewinds the WAL. The hold is reported by writeLock like any other. Re-reviewed 2026-12-08."
+  },
+  "db_checkpointer.go:.passive": {
+    "sha256": "8cd669e9c114c43395d53a813f8591fc1c3fe3d7d91e09e73542435a2be1574a",
+    "reason": "Executes PRAGMA wal_checkpoint(PASSIVE) on a connection supplied by checkpointCycle or checkpointLocked; no lock decision here, both callers pinned. PASSIVE takes SQLite's checkpoint lock, never the WAL write lock, and never invokes the busy handler."
   }
 }

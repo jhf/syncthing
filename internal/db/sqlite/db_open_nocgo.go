@@ -30,11 +30,12 @@ func pageCacheDSNOption(kib int) string {
 	return fmt.Sprintf("&_pragma=cache_size(-%d)", kib)
 }
 
-// walCheckpointDSNOption returns a DSN option setting the WAL autocheckpoint
-// threshold, in pages, for every connection the pool opens
-// (modernc.org/sqlite _pragma options are executed on each new connection).
-func walCheckpointDSNOption(pages int) string {
-	return fmt.Sprintf("&_pragma=wal_autocheckpoint(%d)", pages)
+// walAutocheckpointOffDSNOption turns the WAL autocheckpoint off for every
+// connection the pool opens (modernc.org/sqlite _pragma options are executed
+// on each new connection): no checkpoint inside a COMMIT, the checkpointer
+// runs them without the write lock (db_checkpointer.go).
+func walAutocheckpointOffDSNOption() string {
+	return "&_pragma=wal_autocheckpoint(0)"
 }
 
 func init() {

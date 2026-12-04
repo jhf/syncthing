@@ -9,7 +9,6 @@ package sqlite
 import (
 	"os"
 	"strconv"
-	"sync/atomic"
 )
 
 // SQLite checkpoints the WAL every 1000 pages (~4 MiB at 4 KiB pages) by
@@ -39,21 +38,16 @@ import (
 // is strictly nicer — 128 MiB. The state is probed at open (same moment and
 // same probes as the NOCOW machinery), so a database migrated to NOCOW this
 // run gets the small threshold immediately; the env var beats both.
+//
+// The threshold is applied by the checkpointer (db_checkpointer.go), not by
+// SQLite's wal_autocheckpoint, which is 0: SQLite ran the autocheckpoint
+// inside the COMMIT that crossed it, under the write lock (yarlung
+// 2026-12-03: 26.9 s, 26.8 s of it fsync).
 const (
 	defaultWalAutocheckpointMiB = 1024
 	noCOWWalAutocheckpointMiB   = 128
 	pagesPerMiBAt4KiB           = 256
 )
-
-// autocheckpointPagesForConns carries the threshold chosen at openBase to
-// the cgo driver's ConnectHook (which has no path context). All databases
-// of an instance share one directory and filesystem, so every open computes
-// the same value; last writer wins is therefore benign.
-var autocheckpointPagesForConns atomic.Int32
-
-func init() {
-	autocheckpointPagesForConns.Store(int32(defaultWalAutocheckpointMiB * pagesPerMiBAt4KiB))
-}
 
 // walAutocheckpointPagesFor returns the WAL autocheckpoint threshold in
 // pages for a database at path: env override, else 128 MiB when the
