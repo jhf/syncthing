@@ -13,14 +13,12 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"log/slog"
 	"slices"
 
 	"github.com/jmoiron/sqlx"
 	"github.com/syncthing/syncthing/internal/db"
 	"github.com/syncthing/syncthing/internal/gen/dbproto"
 	"github.com/syncthing/syncthing/internal/itererr"
-	"github.com/syncthing/syncthing/internal/slogutil"
 	"github.com/syncthing/syncthing/lib/osutil"
 	"github.com/syncthing/syncthing/lib/protocol"
 	"github.com/syncthing/syncthing/lib/sliceutil"
@@ -220,7 +218,6 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
 	s.updateLock.Mark("commit")
 
 	s.periodicCheckpointLocked(fs)
-	s.updateLock.Mark("checkpoint")
 	return nil
 }
 
@@ -771,52 +768,16 @@ func (s *folderDB) periodicCheckpointLocked(fs []protocol.FileInfo) {
 		s.updatePoints += len(f.Blocks) * updatePointsPerBlock
 	}
 	if s.updatePoints > updatePointsThreshold {
-		conn, err := s.sql.Conn(context.Background())
-		if err != nil {
-			slog.Debug("Connection error", slog.String("db", s.baseName), slogutil.Error(err))
-			return
-		}
-		defer conn.Close()
-		if _, err := conn.ExecContext(context.Background(), `PRAGMA journal_size_limit = 8388608`); err != nil {
-			slog.Debug("PRAGMA journal_size_limit error", slog.String("db", s.baseName), slogutil.Error(err))
-		}
-
-		// Checkpoint in PASSIVE mode: it copies what it can without waiting on
-		// readers and returns immediately. This runs synchronously in whatever
-		// goroutine happened to update the database - the folder serve loop
-		// during a scan sweep - where RESTART/TRUNCATE must wait for readers,
-		// and the sweep's own iteration snapshot is such a reader: the
-		// checkpoint could not complete, returned busy, and the escalating
-		// retry logic then attempted ever more TRUNCATEs against the same
-		// pinned snapshot. Measured 2026-10-19 on a 197k-entry deletion
-		// sweep: ~100 marks/s at 0% CPU, the serve loop parked in the
-		// checkpoint's sqlite3_step. PASSIVE never stalls the writer; the WAL
-		// size stays bounded by journal_size_limit, and checkpoints complete
-		// fully once readers drain, when the machine is quiet.
-		cmd := `PRAGMA wal_checkpoint(PASSIVE)`
-		row := conn.QueryRowContext(context.Background(), cmd)
-
-		var res, modified, moved int
-		if row.Err() != nil {
-			slog.Debug("Command error", slog.String("db", s.baseName), slog.String("cmd", cmd), slogutil.Error(err))
-		} else if err := row.Scan(&res, &modified, &moved); err != nil {
-			slog.Debug("Command scan error", slog.String("db", s.baseName), slog.String("cmd", cmd), slogutil.Error(err))
-		} else {
-			slog.Debug("Checkpoint result", "db", s.baseName, "checkpointscount", s.checkpointsCount, "updatepoints", s.updatePoints, "res", res, "modified", modified, "moved", moved)
-		}
-
-		// PASSIVE never blocks, so a busy result is not expected; moved <
-		// modified simply means readers pinned part of the WAL, which is fine
-		// - the next checkpoint continues where this one stopped. If a reader
-		// never lets go, though, the WAL never resets and grows without
-		// bound: past walBackstopBytes the backstop goroutine takes over.
-		// It never blocks this writer.
-		if res == 0 && moved == modified {
-			s.checkpointsCount = 0
-		} else {
-			s.checkpointsCount++
-			s.maybeStartWALBackstop()
-		}
+		// The checkpoint itself runs in the checkpointer goroutine, after
+		// this Update releases the write lock (db_checkpointer.go). It ran
+		// here, under the lock, until 2026-12: PASSIVE never waits on
+		// readers or writers, but its fsyncs took up to 17.7 s on yarlung's
+		// disks (2026-12-03 trace), and every writer queued behind them.
+		// PASSIVE, as before: a waiting mode run from the writer's goroutine
+		// could wait on that goroutine's own open read (2026-10-19 sweep
+		// self-deadlock); incomplete checkpoints hand over to the WAL
+		// backstop (db_walbackstop.go).
+		s.requestCheckpoint(true)
 		s.updatePoints = 0
 	}
 }

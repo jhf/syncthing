@@ -43,7 +43,7 @@ var sqlBoundaryNames = map[string]bool{
 	"PrepareNamed": true, "PrepareNamedContext": true, "MustExec": true,
 	"openBase": true, "openFolderDB": true, "openFolderDBForMigration": true, "folderDBOpener": true,
 	"stmt": true, "runScripts": true, "vacuumAndOptimize": true, "expandTemplateVars": true,
-	"recalcNeedForFile": true, "periodicCheckpointLocked": true,
+	"recalcNeedForFile": true, "periodicCheckpointLocked": true, "passive": true,
 	"deviceIdxLocked": true, "folderIdxLocked": true,
 	"pullCommitConnectionLocked": true,
 	"garbageCollectNamesAndVersions": true, "garbageCollectOldDeleted": true,

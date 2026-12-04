@@ -44,10 +44,10 @@ type baseDB struct {
 	// mutex through statement completion or transaction commit/rollback.
 	// Long maintenance yields it between bounded steps. Only exclusive
 	// initialization before publication is exempt.
-	updateLock       writeLock // db_writelock.go: reports holds that kept writers waiting
-	updatePoints     int
-	checkpointsCount int
-	walBackstop      walBackstop // db_walbackstop.go
+	updateLock   writeLock // db_writelock.go: reports holds that kept writers waiting
+	updatePoints int
+	walBackstop  walBackstop     // db_walbackstop.go
+	checkpointer walCheckpointer // db_checkpointer.go: every checkpoint, never under updateLock
 
 	statementsMut sync.RWMutex
 	statements    map[string]*sqlx.Stmt
@@ -80,16 +80,16 @@ func openBase(path string, maxOpenConns, maxIdleConns int, pragmas, schemaScript
 
 	// Checkpoint threshold follows the NOCOW state probed above:
 	// rare-and-large under CoW, small under NOCOW where checkpoints are
-	// in-place and cheap.
+	// in-place and cheap. The checkpointer applies it (db_checkpointer.go);
+	// SQLite's own autocheckpoint is off on every connection.
 	ckptPages := walAutocheckpointPagesFor(path)
-	autocheckpointPagesForConns.Store(int32(ckptPages))
 
 	// Open the database with options to enable foreign keys and recursive
 	// triggers (needed for the delete+insert triggers on row replace).
 	pathURL := url.URL{
 		Scheme:   "file",
 		Path:     fileToUriPath(path),
-		RawQuery: commonOptions + pageCacheDSNOption(pageCachePerConnKiB(maxOpenConns)) + walCheckpointDSNOption(ckptPages),
+		RawQuery: commonOptions + pageCacheDSNOption(pageCachePerConnKiB(maxOpenConns)) + walAutocheckpointOffDSNOption(),
 	}
 	sqlDB, err := sqlx.Open(dbDriver, pathURL.String())
 	if err != nil {
@@ -123,6 +123,8 @@ func openBase(path string, maxOpenConns, maxIdleConns int, pragmas, schemaScript
 			"SyncthingVersion":       build.LongVersion,
 		},
 	}
+	db.checkpointer.threshold = uint32(ckptPages)
+	db.updateLock.released = func() { db.requestCheckpoint(false) }
 
 	// Create a specific connection for the schema setup and migration to
 	// run in. We do this because we need to disable foreign keys for the
@@ -245,6 +247,9 @@ func fileToUriPath(path string) string {
 func (s *baseDB) Close() error {
 	backlog, mx, ok := walBacklog(s.path)
 	slog.Info("Closing database", slog.String("db", s.baseName), slog.Bool("wal", ok), slog.Uint64("walBacklogFrames", uint64(backlog)), slog.Uint64("walFrames", uint64(mx)), slog.Int64("walBytes", walSize(s.path)))
+	// A checkpoint in progress is interrupted (it resumes from the WAL at
+	// the next open); none starts afterwards.
+	closeStep(s.baseName, "checkpointer", s.stopCheckpointer)
 	// A writer still holding updateLock (e.g. a maintenance step) delays
 	// the close: time the wait as its own step.
 	closeStep(s.baseName, "write-lock", func() {
@@ -263,6 +268,7 @@ func (s *baseDB) Close() error {
 	// replays the WAL (db_noclosecheckpoint_cgo.go).
 	var err error
 	closeStep(s.baseName, "connections", func() { err = s.sql.Close() })
+	releaseSHMFile(s.path)
 	return wrap(err)
 }
 
