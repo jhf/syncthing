@@ -31,21 +31,20 @@ func pageCacheDSNOption(kib int) string {
 	return fmt.Sprintf("&_cache_size=-%d", kib)
 }
 
-// walCheckpointDSNOption returns no DSN option for the cgo driver:
-// mattn/go-sqlite3 (v1.14.52) supports neither _wal_autocheckpoint nor
-// generic _pragma options, so the threshold is set by the ConnectHook
-// below, which runs on every connection the pool opens.
-func walCheckpointDSNOption(pages int) string {
+// walAutocheckpointOffDSNOption returns no DSN option for the cgo driver:
+// mattn/go-sqlite3 supports neither _wal_autocheckpoint nor
+// generic _pragma options, so the ConnectHook below turns the
+// autocheckpoint off on every connection the pool opens.
+func walAutocheckpointOffDSNOption() string {
 	return ""
 }
 
 func init() {
 	sql.Register(dbDriver, &sqlite3.SQLiteDriver{
 		ConnectHook: func(conn *sqlite3.SQLiteConn) error {
-			// The DSN already put the database in WAL mode
-			// (_journal_mode=WAL), so the threshold sticks; setting it on a
-			// non-WAL database is silently ignored.
-			_, err := conn.Exec(fmt.Sprintf("PRAGMA wal_autocheckpoint(%d)", autocheckpointPagesForConns.Load()), nil)
+			// No checkpoint inside a COMMIT: the checkpointer runs them
+			// without the write lock (db_checkpointer.go).
+			_, err := conn.Exec("PRAGMA wal_autocheckpoint(0)", nil)
 			return err
 		},
 	})
