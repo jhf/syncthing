@@ -68,7 +68,10 @@ func writingSQL(q string) bool {
 	}
 	if strings.HasPrefix(q, "PRAGMA") {
 		// Read-only or connection-local. Everything else is conservatively a write.
-		for _, s := range []string{"FREELIST_COUNT", "PAGE_COUNT", "PAGE_SIZE", "BUSY_TIMEOUT", "FOREIGN_KEYS", "WAL_AUTOCHECKPOINT"} {
+		// A PASSIVE checkpoint takes SQLite's checkpoint lock, never the WAL
+		// write lock, and never waits: it runs without updateLock by design
+		// (db_checkpointer.go). journal_size_limit is connection-local.
+		for _, s := range []string{"FREELIST_COUNT", "PAGE_COUNT", "PAGE_SIZE", "BUSY_TIMEOUT", "FOREIGN_KEYS", "WAL_AUTOCHECKPOINT", "WAL_CHECKPOINT(PASSIVE)", "JOURNAL_SIZE_LIMIT"} {
 			if strings.Contains(q, s) {
 				return false
 			}
@@ -255,7 +258,7 @@ func attachWriterProbe(t *testing.T, b *baseDB) *writerProbe {
 	}
 	name := fmt.Sprintf("writer_probe_%d", probeSerial.Add(1))
 	sql.Register(name, p)
-	u := url.URL{Scheme: "file", Path: fileToUriPath(b.path), RawQuery: commonOptions}
+	u := url.URL{Scheme: "file", Path: fileToUriPath(b.path), RawQuery: commonOptions + walAutocheckpointOffDSNOption()}
 	pool, err := sqlx.Open(name, u.String())
 	if err != nil {
 		t.Fatal(err)

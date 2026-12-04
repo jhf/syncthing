@@ -55,14 +55,16 @@ func TestWriteLockReportsHoldWithWaiters(t *testing.T) {
 	var once sync.Once
 	done := make(chan error, 1)
 	p.before = func(q string) {
-		if !strings.Contains(strings.ToUpper(q), "WAL_CHECKPOINT") {
+		// tidy's first locked step. (The checkpoint, yarlung's case, no
+		// longer runs under the lock: db_checkpointer.go.)
+		if !strings.Contains(strings.ToUpper(q), "FREELIST_COUNT") {
 			return
 		}
 		once.Do(func() {
 			go func() {
 				done <- fdb.Update(protocol.LocalDeviceID, []protocol.FileInfo{genFile("behind-checkpoint", 1, 1)}, db.UpdateOptions{})
 			}()
-			// A checkpoint on slow disks, with the Update parked on the lock.
+			// A slow locked step, with the Update parked on the lock.
 			time.Sleep(stall)
 		})
 	}
