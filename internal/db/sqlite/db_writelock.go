@@ -33,6 +33,9 @@ type writeLock struct {
 	since   time.Time    // guarded by mu
 	phases  []lockPhase  // guarded by mu: Mark calls of the current hold
 	waiting atomic.Int32 // goroutines blocked in Lock
+	// released, when set, runs after every release, outside the mutex. It
+	// must not block (baseDB: pokes the WAL checkpointer).
+	released func()
 }
 
 // lockPhase is one named step of a hold, ending at its offset from Lock.
@@ -88,6 +91,9 @@ func (l *writeLock) Unlock() {
 			attrs = append(attrs, slog.String("phases", phases))
 		}
 		slog.Info("Database write lock held while writers waited", attrs...)
+	}
+	if l.released != nil {
+		l.released()
 	}
 }
 
