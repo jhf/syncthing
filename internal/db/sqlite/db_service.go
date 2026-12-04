@@ -290,13 +290,13 @@ func tidy(ctx context.Context, db *baseDB) error {
 			break
 		}
 	}
-	if err := step(`PRAGMA journal_size_limit = 8388608`, nil); err != nil {
-		return err
-	}
+	// The checkpoint runs in the checkpointer goroutine, without updateLock
+	// (db_checkpointer.go): as a locked step it held the lock through its
+	// fsyncs, 12.7 s on yarlung 2026-11-28 07:35:47. PASSIVE, as before:
 	// TRUNCATE can wait on a pinned reader whose consumer is waiting for
-	// Update and hence this mutex. PASSIVE never waits for readers/writers.
-	// Its result reports busy, WAL pages and checkpointed pages in the log.
-	return step(`PRAGMA wal_checkpoint(PASSIVE)`, nil)
+	// Update. The checkpointer sets journal_size_limit on its connection.
+	db.requestCheckpoint(true)
+	return nil
 }
 
 func garbageCollectNamesAndVersions(ctx context.Context, fdb *folderDB) error {
