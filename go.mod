@@ -129,4 +129,4 @@ tool (
 	golang.org/x/tools/cmd/goimports
 )
 
-replace github.com/syncthing/notify => github.com/jhf/notify v0.0.0-20261124202936-13a2142b46a5
+replace github.com/syncthing/notify => github.com/jhf/notify v0.0.0-20261212083401-fab8fd9dd51e
