@@ -296,3 +296,29 @@ func TestFullScanRebasesWatermarkAfterJournalReset(t *testing.T) {
 		t.Fatal("batch watermark above the rebased position was discarded")
 	}
 }
+
+// 2026-12-22 18:25:20: an ignore change restarted the watch, which replayed
+// from the position the process had started from at 17:44 (9.8M event IDs
+// back) instead of the persisted watermark. The replay never caught up.
+func TestRestartWatchContinuesFromPersistedWatermark(t *testing.T) {
+	fs.ResetWatchReplay()
+	t.Cleanup(fs.ResetWatchReplay)
+	_, f := setupSendReceiveFolder(t)
+	head := fs.CurrentWatchEventID()
+	if head < 2000 {
+		t.Skipf("journal head %d unusable for this test", head)
+	}
+	fs.SetWatchReplaySince(head - 1000) // boot
+	f.lastReplayWatermark.Store(head - 1000)
+	f.persistWatchReplayWatermark(head - 10) // scanned since
+
+	must(t, f.restartWatch(t.Context()))
+	t.Cleanup(f.stopWatch)
+
+	if got := fs.WatchReplaySince(); got < head-10 {
+		t.Fatalf("restarted watch replays from %d, want the watermark %d", got, head-10)
+	}
+	if !fs.WatchReplayArmed() {
+		t.Fatal("replay disarmed by the restart")
+	}
+}

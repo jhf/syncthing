@@ -91,6 +91,13 @@ func WatchReplaySupported() bool { return true }
 // events. Must be called before the corresponding Watch.
 func SetWatchReplaySince(id uint64) { notify.SetSinceEventID(id) }
 
+// MoveWatchReplaySince replaces the seed, in either direction, for a watch
+// about to restart whose consumer has scanned everything below id.
+func MoveWatchReplaySince(id uint64) { notify.MoveSinceEventID(id) }
+
+// WatchReplaySince returns the position the next watch starts from.
+func WatchReplaySince() uint64 { return notify.SinceEventID() }
+
 // ResetWatchReplay abandons replay: subsequently started watchers begin at
 // the current journal position.
 func ResetWatchReplay() { notify.ResetSinceEventID() }

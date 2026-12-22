@@ -40,6 +40,12 @@ func WatchReplaySupported() bool { return false }
 // SetWatchReplaySince is a no-op without journal support.
 func SetWatchReplaySince(uint64) {}
 
+// MoveWatchReplaySince is a no-op without journal support.
+func MoveWatchReplaySince(uint64) {}
+
+// WatchReplaySince returns 0 without journal support.
+func WatchReplaySince() uint64 { return 0 }
+
 // ResetWatchReplay is a no-op without journal support.
 func ResetWatchReplay() {}
 
