@@ -2028,8 +2028,21 @@ func (f *folder) scheduleWatchRestart() {
 // this asynchronously, you should probably use scheduleWatchRestart instead.
 func (f *folder) restartWatch(ctx context.Context) error {
 	f.stopWatch()
+	f.reseedWatchReplay()
 	f.startWatch(ctx)
 	return f.scanSubdirs(ctx, nil)
+}
+
+// reseedWatchReplay moves the journal position the next watch starts from up
+// to the last persisted watermark. The seed only ever moves backwards and
+// still holds the position this process started from, so a watch restarted
+// for an ignore change replayed everything since then: on 2026-12-22 at
+// 18:25:20, 9.8M event IDs, already scanned, on top of the full scan that
+// follows here. Everything below the watermark is indexed.
+func (f *folder) reseedWatchReplay() {
+	if w := f.lastReplayWatermark.Load(); w > 0 && fs.WatchReplayArmed() {
+		fs.MoveWatchReplaySince(w)
+	}
 }
 
 // startWatch should only ever be called synchronously. If you want to use
