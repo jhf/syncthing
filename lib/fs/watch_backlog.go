@@ -271,7 +271,7 @@ func (f *BasicFilesystem) absorbEvent(ev notify.EventInfo, name string, roots []
 		b.overAfter = append(b.overAfter, ev)
 		return
 	}
-	if ignore.Match(rel).IsIgnored() {
+	if ignore.Match(rel).IsIgnored() && !IsNoSyncMarker(rel) {
 		return
 	}
 	b.absorb(rel, eventID(ev))

@@ -129,6 +129,7 @@ type Matcher struct {
 	patterns       []Pattern // patterns including those from included files
 	curHash        string
 	changeDetector ChangeDetector
+	noSync         noSyncDirs
 	mut            sync.Mutex
 }
 
@@ -248,6 +249,11 @@ func (m *Matcher) match(file string) (ignoreresult.R, *Pattern) {
 
 	case file == ".":
 		return ignoreresult.NotIgnored, nil
+
+	case fs.IsNoSyncMarker(file), m.NoSync(file):
+		// Without the skip-directory bit, so that a watch set up while the
+		// directory is marked still covers it when the marker is removed.
+		return ignoreresult.Ignored, nil
 	}
 
 	m.mut.Lock()

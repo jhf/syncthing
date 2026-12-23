@@ -95,6 +95,36 @@ func TestWatchIgnore(t *testing.T) {
 	testScenario(t, name, testCase, expectedEvents, allowedEvents, fakeMatcher{ignore: filepath.Join(name, ignored), skipIgnoredDirs: true}, false)
 }
 
+// The marker's own events get through although it lies in an ignored
+// directory: removing it must be noticed without a full scan.
+func TestWatchNoSyncMarkerInIgnoredDir(t *testing.T) {
+	if build.IsOpenBSD {
+		t.Skip(failsOnOpenBSD)
+	}
+	name := "nosync"
+	testFs.MkdirAll(filepath.Join(name, "marked"), 0o777)
+	marker := filepath.Join("marked", NoSyncMarker)
+
+	testCase := func() {
+		createTestFile(name, filepath.Join("marked", "ignored"))
+		createTestFile(name, marker)
+	}
+	expectedEvents := []Event{{marker, NonRemove, 0}}
+	allowedEvents := []Event{{name, NonRemove, 0}}
+	testScenario(t, name, testCase, expectedEvents, allowedEvents, belowMatcher(filepath.Join(name, "marked")), false)
+}
+
+// belowMatcher ignores a directory and its contents, without allowing to
+// skip it when setting up the watch.
+type belowMatcher string
+
+func (m belowMatcher) Match(name string) ignoreresult.R {
+	if name == string(m) || IsParent(name, string(m)) {
+		return ignoreresult.Ignored
+	}
+	return ignoreresult.NotIgnored
+}
+
 func TestWatchInclude(t *testing.T) {
 	if build.IsOpenBSD {
 		t.Skip(failsOnOpenBSD)
@@ -542,7 +572,7 @@ func sleepMs(ms int) {
 	time.Sleep(time.Duration(ms) * time.Millisecond)
 }
 
-func testScenario(t *testing.T, name string, testCase func(), expectedEvents, allowedEvents []Event, fm fakeMatcher, ignorePerms bool) {
+func testScenario(t *testing.T, name string, testCase func(), expectedEvents, allowedEvents []Event, fm Matcher, ignorePerms bool) {
 	if err := testFs.MkdirAll(name, 0o755); err != nil {
 		panic(fmt.Sprintf("Failed to create directory %s: %s", name, err))
 	}

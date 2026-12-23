@@ -160,7 +160,7 @@ func (f *BasicFilesystem) watchLoop(ctx context.Context, name string, roots []st
 			return
 		}
 
-		if ignore.Match(relPath).IsIgnored() && !IsWatchBarrierCanary(relPath) {
+		if ignore.Match(relPath).IsIgnored() && !IsWatchBarrierCanary(relPath) && !IsNoSyncMarker(relPath) {
 			l.Debugln(f.Type(), f.URI(), "Watch: Ignoring", relPath)
 			continue
 		}

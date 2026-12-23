@@ -478,6 +478,18 @@ func (w *walker) walkAndHashFiles(ctx context.Context, toHashChan chan<- protoco
 		nonNormPath := path
 		path = normalizePath(path)
 
+		// A marker met on the way was created after its directory was entered.
+		if fs.IsNoSyncMarker(path) {
+			w.Matcher.CheckNoSync(filepath.Dir(path))
+			return skip
+		}
+		if info != nil && info.IsDir() && w.Matcher.CheckNoSync(path) {
+			return fs.SkipDir
+		}
+		if w.Matcher.NoSync(path) {
+			return skip
+		}
+
 		if m := w.Matcher.Match(path); m.IsIgnored() {
 			l.Debugln(w, "ignored (patterns):", path)
 			// Only descend if matcher says so and the current file is not a symlink.

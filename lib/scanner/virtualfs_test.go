@@ -28,6 +28,9 @@ type infiniteFS struct {
 var errNotSupp = errors.New("not supported")
 
 func (i infiniteFS) Lstat(name string) (fs.FileInfo, error) {
+	if fs.IsNoSyncMarker(name) {
+		return nil, fs.ErrNotExist
+	}
 	return fakeInfo{name, i.filesize}, nil
 }
 

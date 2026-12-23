@@ -249,6 +249,7 @@ func newFolder(model *model, ignores *ignore.Matcher, cfg config.FolderConfigura
 	<-f.btrfsPairTimer.C
 
 	registerFolderMetrics(f.ID)
+	f.initNoSync()
 
 	return &f
 }
@@ -982,6 +983,12 @@ func (f *folder) scanSubdirs(ctx context.Context, subDirs []string) (retErr erro
 		}
 
 		subDirs[i] = sub
+	}
+
+	if len(subDirs) == 0 {
+		f.applyNoSyncMarkers(nil)
+	} else if subDirs = f.applyNoSyncMarkers(subDirs); len(subDirs) == 0 {
+		return nil // only a marker in the folder root; no paths would mean everything
 	}
 
 	// Clean the list of subitems to ensure that we start at a known
