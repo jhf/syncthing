@@ -716,6 +716,12 @@ func (f *folder) shutdownBtrfsBaseline(ctx context.Context) {
 		f.sl.InfoContext(ctx, "Btrfs baseline: skipping pairing, index not provably complete")
 		return
 	}
+	// A pending root batch means a full scan, which no shutdown budget
+	// covers; trying would only delay the shutdown.
+	if f.watchPending != nil && f.watchPending.set.Root() {
+		f.sl.InfoContext(ctx, "Btrfs baseline: skipping pairing, a full scan is pending")
+		return
+	}
 	// Nor while the watch session is still being set up (35-44 min on
 	// yarlung): a change in a directory not yet watched never reaches the
 	// index, so the barrier proves nothing. The aggregator is not running

@@ -447,22 +447,7 @@ func (f *folder) Serve(ctx context.Context) error {
 
 		case fsEvents := <-f.watchChan:
 			f.sl.DebugContext(ctx, "Scan due to watcher")
-			if isRootWatchBatch(fsEvents.Paths) {
-				f.noteRootWatchBatch(ctx, "serve")
-			}
-			if f.watchPending != nil {
-				// Deferred batches are older: scan them with this one, so
-				// the watermark never passes an unscanned event.
-				f.watchPending.add(fsEvents.Paths, fsEvents.MaxEventID)
-				err = f.servicePendingWatch(ctx)
-				break
-			}
-			err = f.scanSubdirs(ctx, fsEvents.Paths)
-			if err == nil {
-				// Batches deferred during this scan may hold events below
-				// this watermark (the aggregator delays removes).
-				f.persistWatchReplayWatermarkAfterPending(fsEvents.MaxEventID)
-			}
+			err = f.scanWatchBatch(ctx, fsEvents)
 
 		case <-f.watchPendingReady:
 			err = f.servicePendingWatch(ctx)
@@ -1107,6 +1092,12 @@ func (f *folder) scanSubdirs(ctx context.Context, subDirs []string) (retErr erro
 	if err := batch.Flush(); err != nil {
 		return err
 	}
+	// A cancelled walk ends like a finished one: its results just stop. It
+	// must not count as a scan, or callers record as covered what was never
+	// looked at (watch watermark, replay, baseline).
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// The walk is done: from here on (deletion sweep) newly dequeued watch
 	// batches can no longer be integrated, only deferred.
 	if cover != nil {
@@ -1133,7 +1124,10 @@ func (f *folder) scanSubdirs(ctx context.Context, subDirs []string) (retErr erro
 	if err := batch.Flush(); err != nil {
 		return err
 	}
-
+	// A cancelled sweep just stops too, with deletions left unrecorded.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	f.ScanCompleted()
 	if subDirs == nil || (len(subDirs) == 1 && subDirs[0] == "") {
 		f.fullScanOK.Store(true)
@@ -2402,6 +2396,16 @@ func (f *folder) shutdownWork() {
 // the folder's shared shutdown budget (shutdownWork).
 func (f *folder) drainWatchQueueOnShutdown(ctx context.Context) {
 	paths, maxEventID := f.takeWatchPending()
+	// What is not scanned here goes back to the pending set, where the
+	// baseline pairing after this looks. Dropping it let the pairing record
+	// a complete index: yarlung, 2026-12-23 18:22:25, lost 76 paths, a file
+	// created at 18:17 among them.
+	drained := false
+	defer func() {
+		if !drained {
+			f.putBackWatchPaths(paths, maxEventID)
+		}
+	}()
 	if isRootWatchBatch(paths) {
 		f.sl.Info("Not draining watch queue on shutdown: root rescan pending, watermark left behind")
 		return
@@ -2414,20 +2418,18 @@ func (f *folder) drainWatchQueueOnShutdown(ctx context.Context) {
 	for {
 		select {
 		case b := <-f.watchChan:
-			for _, p := range b.Paths {
-				if p == "." || p == "" {
-					f.sl.Info("Not draining watch queue on shutdown: root rescan queued, watermark left behind", "droppedBatches", batches)
-					return
-				}
-			}
 			batches++
 			paths = append(paths, b.Paths...)
 			if b.MaxEventID > maxEventID {
 				maxEventID = b.MaxEventID
 			}
+			if isRootWatchBatch(b.Paths) {
+				f.sl.Info("Not draining watch queue on shutdown: root rescan queued, watermark left behind", "batches", batches)
+				return
+			}
 		default:
 			if maxEventID == 0 {
-				return
+				return // no journal, so no watermark; only the pairing needs these
 			}
 			subs := unifySubs(paths, func(file string) bool {
 				_, ok, err := f.db.GetDeviceFile(f.folderID, protocol.LocalDeviceID, file)
@@ -2437,6 +2439,7 @@ func (f *folder) drainWatchQueueOnShutdown(ctx context.Context) {
 				f.sl.Info("Shutdown watch-queue drain scan failed, watermark left behind", slogutil.Error(err))
 				return
 			}
+			drained = true
 			f.persistWatchReplayWatermark(maxEventID)
 			f.sl.Info("Drained watch queue before shutdown", "batches", batches, "paths", len(subs), "watermark", maxEventID)
 			return

@@ -231,14 +231,46 @@ func (f *folder) servicePendingWatch(ctx context.Context) error {
 	err := f.scanSubdirs(ctx, paths)
 	f.scanningPending = false
 	if err != nil {
-		if f.watchPending == nil {
-			f.watchPending = p
-		} else {
-			f.watchPending.add(paths, p.maxID)
-		}
+		f.putBackWatchPaths(paths, p.maxID)
 		return err
 	}
 	f.persistWatchReplayWatermarkAfterPending(p.maxID)
+	return nil
+}
+
+// putBackWatchPaths keeps the paths of a failed or cancelled scan pending,
+// without signalling the Serve loop (see servicePendingWatch).
+func (f *folder) putBackWatchPaths(paths []string, maxID uint64) {
+	if len(paths) == 0 {
+		return
+	}
+	if f.watchPending == nil {
+		f.watchPending = newWatchPendingSet()
+	}
+	f.watchPending.add(paths, maxID)
+}
+
+// scanWatchBatch scans a batch dequeued by the Serve loop.
+func (f *folder) scanWatchBatch(ctx context.Context, b watchaggregator.Batch) error {
+	if isRootWatchBatch(b.Paths) {
+		f.noteRootWatchBatch(ctx, "serve")
+	}
+	if f.watchPending != nil {
+		// Deferred batches are older: scan them with this one, so the
+		// watermark never passes an unscanned event.
+		f.watchPending.add(b.Paths, b.MaxEventID)
+		return f.servicePendingWatch(ctx)
+	}
+	if err := f.scanSubdirs(ctx, b.Paths); err != nil {
+		// A shutdown cancels the scan of a batch nobody else holds.
+		// The pending set gives it to the shutdown drain, and stops the
+		// baseline pairing when it cannot be scanned in time.
+		f.putBackWatchPaths(b.Paths, b.MaxEventID)
+		return err
+	}
+	// Batches deferred during this scan may hold events below this
+	// watermark (the aggregator delays removes).
+	f.persistWatchReplayWatermarkAfterPending(b.MaxEventID)
 	return nil
 }
 
