@@ -851,6 +851,8 @@ func cleanConfigDirectory() {
 		"index-v0.14.0.db-migrated": 14 * 24 * time.Hour, // keep old index format for two weeks
 		"config.xml.v*":             30 * 24 * time.Hour, // old config versions for a month
 		"support-bundle-*":          30 * 24 * time.Hour, // keep old support bundle zip or folder for a month
+		"*.log":                     30 * 24 * time.Hour, // logs under a former --log-file name, which rotation never removes
+		"*.log.zst":                 30 * 24 * time.Hour, // archived logs
 	}
 
 	locations := slices.Compact([]string{
